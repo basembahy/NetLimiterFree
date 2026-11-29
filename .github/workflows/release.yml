@@ -1,0 +1,99 @@
+name: Build & Publish Windows Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to attach binaries to (e.g. v5.5.0)'
+        required: false
+        default: 'v5.5.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Restore & Run Verification Tests
+        shell: pwsh
+        run: |
+          dotnet restore NetLimiterPro.sln
+          dotnet build NetLimiterPro.sln -c Release --no-restore
+          dotnet run --project tests/NetLimiterPro.Tests/NetLimiterPro.Tests.csproj -c Release --no-build
+
+      - name: Publish Portable App & Windows Setup Installer (Self-Contained Win-x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $root = $PWD.Path
+          $releaseDir = Join-Path $root "Release"
+          $appDir = Join-Path $releaseDir "NetLimiterPro-Portable"
+          $payloadZip = Join-Path $root "src\NetLimiterPro.Installer\Payload\payload.zip"
+          $portableZip = Join-Path $releaseDir "NetLimiterPro-Portable-win-x64.zip"
+          $installerOut = Join-Path $root "src\NetLimiterPro.Installer\bin\Release\publish"
+
+          New-Item -ItemType Directory -Force -Path $appDir, (Split-Path $payloadZip -Parent), (Join-Path $appDir "Data\logs") | Out-Null
+
+          dotnet publish src/NetLimiterPro.App/NetLimiterPro.App.csproj `
+            -c Release -r win-x64 --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:EnableCompressionInSingleFile=true `
+            -p:DebugType=none -p:DebugSymbols=false `
+            -o $appDir
+
+          Copy-Item "native\windivert\WinDivert-2.2.2-A\x64\WinDivert.dll" $appDir -Force
+          Copy-Item "native\windivert\WinDivert-2.2.2-A\x64\WinDivert64.sys" $appDir -Force
+          Copy-Item "native\windivert\WinDivert-2.2.2-A\LICENSE" (Join-Path $appDir "WinDivert-LICENSE.txt") -Force
+          Get-ChildItem $appDir -Filter *.pdb | Remove-Item -Force -ErrorAction SilentlyContinue
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          if (Test-Path $payloadZip) { Remove-Item $payloadZip -Force }
+          [System.IO.Compression.ZipFile]::CreateFromDirectory($appDir, $payloadZip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+          Copy-Item $payloadZip $portableZip -Force
+
+          dotnet publish src/NetLimiterPro.Installer/NetLimiterPro.Installer.csproj `
+            -c Release -r win-x64 --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:EnableCompressionInSingleFile=true `
+            -p:DebugType=none -p:DebugSymbols=false `
+            -o $installerOut
+
+          Copy-Item (Join-Path $installerOut "NetLimiterPro-Setup.exe") (Join-Path $releaseDir "NetLimiterPro-Setup.exe") -Force
+          Get-ChildItem $releaseDir | Select-Object Name, Length
+
+      - name: Publish Assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ inputs.tag }}" }
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "v5.5.0" }
+
+          $exists = gh release view $tag 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag `
+              "Release/NetLimiterPro-Setup.exe" `
+              "Release/NetLimiterPro-Portable-win-x64.zip" `
+              --title "NetLimiter Free $tag (Windows x64)" `
+              --notes-file README.md
+          } else {
+            gh release upload $tag `
+              "Release/NetLimiterPro-Setup.exe" `
+              "Release/NetLimiterPro-Portable-win-x64.zip" `
+              --clobber
+          }
