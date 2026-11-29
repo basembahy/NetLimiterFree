@@ -6,12 +6,11 @@ A native, open-source **Windows Desktop Network Monitor, Per-App Bandwidth Limit
 
 ## Direct Download (Windows 10 / 11 x64)
 
-No runtime installation required — both downloads are **100% self-contained Windows x64 binaries** with all features unlocked:
+No runtime installation required — the installer is a **100% self-contained Windows x64 binary** with all features unlocked:
 
 | Edition | Download Link | Description |
 |---|---|---|
-| **Windows Installer** *(Recommended)* | **[Download NetLimiterPro-Setup.exe](https://github.com/basembahy/NetLimiterFree/releases/latest/download/NetLimiterPro-Setup.exe)** | Standard Windows Setup Wizard — installs to Program Files, creates Desktop & Start Menu shortcuts, enables automatic background startup on boot, and registers an Uninstaller in Windows Installed Apps. |
-| **Portable Edition (ZIP)** | **[Download NetLimiterPro-Portable-win-x64.zip](https://github.com/basembahy/NetLimiterFree/releases/latest/download/NetLimiterPro-Portable-win-x64.zip)** | Extract anywhere and run `NetLimiterPro.exe` (no installation needed). Automatically registers itself to keep running in the System Tray and start with Windows. |
+| **Windows Installer** | **[Download NetLimiterPro-Setup.exe](https://github.com/basembahy/NetLimiterFree/releases/latest/download/NetLimiterPro-Setup.exe)** | Standard Windows Setup Wizard — installs to Program Files, creates Desktop & Start Menu shortcuts, enables automatic background startup on boot, preserves your data on upgrades, and registers an Uninstaller in Windows Installed Apps. |
 | **All Releases & Changelog** | **[View GitHub Releases](https://github.com/basembahy/NetLimiterFree/releases)** | Browse all versions and release notes. |
 
 > **Tip:** Run as **Administrator** (or launch via the installer's Desktop/Start Menu shortcut) to activate the **WinDivert 2.2 Kernel Engine** for real-time bandwidth throttling, interactive firewall blocking, Priority QoS, and data quota enforcement. Once launched elevated once, Windows automatically starts it silently in the background tray on every reboot with zero UAC prompts.
@@ -45,7 +44,7 @@ No runtime installation required — both downloads are **100% self-contained Wi
   * **By Application**: Real app logos, hidden-by-default Executable Path (toggleable anytime via `Show Paths`), interactive time-series bar chart, and visual `0-100%` Share progress bars.
   * **By Website / Domain**: Real domain tracking via TLS SNI (HTTPS), HTTP `Host:` headers, and Reverse DNS with visual `0-100%` Share bars and WHOIS/Traceroute/Block actions.
   * Press **Ctrl+Shift+S** or click the camera to save a PNG to `Data/screenshots` and copy it to the clipboard. **Print Screen** and **Win+Shift+S** use your Windows capture settings.
-* **Built-in GitHub Auto-Updater (`⬆ Check for Updates`)**: Automatically checks GitHub Releases in the background, notifies you when a newer version is available, and offers 1-click download & install right from the top header menu (preserving your `Data\` rules & statistics for both Installed and Portable editions).
+* **Built-in GitHub Auto-Updater (`⬆ Check for Updates`)**: Automatically checks GitHub Releases in the background, notifies you when a newer version is available, and offers 1-click download & install right from the top header menu (preserving your `Data\` rules, quotas, and statistics database).
 * **Audited Connection History**: Searchable SQLite log of past connections with protocol, remote IP/hostname, port, zone, bytes transferred, and firewall status.
 * **Built-in Network Tools & Remote Web Administration**:
   * Real **WHOIS** (RFC 3912 with referral following), **Traceroute**, and **Ping** utilities.
@@ -63,18 +62,16 @@ No runtime installation required — both downloads are **100% self-contained Wi
 
 ### Commands
 ```powershell
-# Build solution & run verification test suite (38 tests)
+# Build solution & run verification test suite (55 tests)
 dotnet build NetLimiterPro.sln
 dotnet run --project tests\NetLimiterPro.Tests\NetLimiterPro.Tests.csproj
 
-# Build self-contained Portable folder, Portable ZIP, and Windows Setup Installer (.exe)
+# Build self-contained Windows Setup Installer (.exe)
 powershell -ExecutionPolicy Bypass -File .\build-release.ps1
 ```
 
-Outputs are created in `Release\`:
+Output is created in `Release\`:
 * `Release\NetLimiterPro-Setup.exe`
-* `Release\NetLimiterPro-Portable-win-x64.zip`
-* `Release\NetLimiterPro-Portable\`
 
 ---
 
