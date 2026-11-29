@@ -95,7 +95,7 @@ if ((Test-Path $legacyData) -and !(Test-Path (Join-Path $dataDir "stats.db"))) {
 
 # Create README.txt in Release folder
 @"
-NetLimiter Pro 5.7 — Windows Desktop Application & Installer
+NetLimiter Pro 5.7.1 — Windows Desktop Application & Installer
 ============================================================
 
 CONTENTS OF THIS RELEASE FOLDER:

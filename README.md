@@ -44,7 +44,7 @@ No runtime installation required — both downloads are **100% self-contained Wi
   * Automatically refreshes immediately on opening the **Stats** tab and updates live every **5 seconds** while open.
   * **By Application**: Real app logos, hidden-by-default Executable Path (toggleable anytime via `Show Paths`), interactive time-series bar chart, and visual `0-100%` Share progress bars.
   * **By Website / Domain**: Real domain tracking via TLS SNI (HTTPS), HTTP `Host:` headers, and Reverse DNS with visual `0-100%` Share bars and WHOIS/Traceroute/Block actions.
-  * Built-in **Screenshot** button (`Ctrl+Shift+S` / `PrintScreen`) that copies directly to Clipboard and saves PNG even while elevated.
+  * Press **Ctrl+Shift+S** or click the camera to save a PNG to `Data/screenshots` and copy it to the clipboard. **Print Screen** and **Win+Shift+S** use your Windows capture settings.
 * **Built-in GitHub Auto-Updater (`⬆ Check for Updates`)**: Automatically checks GitHub Releases in the background, notifies you when a newer version is available, and offers 1-click download & install right from the top header menu (preserving your `Data\` rules & statistics for both Installed and Portable editions).
 * **Audited Connection History**: Searchable SQLite log of past connections with protocol, remote IP/hostname, port, zone, bytes transferred, and firewall status.
 * **Built-in Network Tools & Remote Web Administration**:

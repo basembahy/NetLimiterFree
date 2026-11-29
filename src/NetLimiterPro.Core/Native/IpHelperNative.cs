@@ -406,11 +406,8 @@ public sealed class ProcessMetadataResolver
             return new ProcessMetadata
             {
                 Pid = 0,
-                ProcessName = "System Idle / Kernel",
-                DisplayName = "System / Windows Kernel",
-                ExePath = "System",
-                Publisher = "Microsoft Corporation",
-                IsSigned = true
+                ProcessName = "Unattributed traffic",
+                DisplayName = "Unattributed traffic"
             };
         }
 

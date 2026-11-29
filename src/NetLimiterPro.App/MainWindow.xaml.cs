@@ -289,7 +289,7 @@ public partial class MainWindow : Window
         {
             _trayIcon = new WinForms.NotifyIcon
             {
-                Text = "NetLimiter Pro 5.7",
+                Text = "NetLimiter Pro 5.7.1",
                 Visible = true
             };
 
@@ -1711,45 +1711,33 @@ public partial class MainWindow : Window
 
     private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
     {
-        if (e.Key == Key.Snapshot || (e.Key == Key.S && Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift)))
+        if (e.Key == Key.S && Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift))
         {
             e.Handled = true;
-            CaptureAndSaveScreenshot(promptSave: false);
+            CaptureAndSaveScreenshot();
         }
     }
 
-    private void BtnCaptureScreenshot_Click(object sender, RoutedEventArgs e) => CaptureAndSaveScreenshot(promptSave: false);
+    private void BtnCaptureScreenshot_Click(object sender, RoutedEventArgs e) => CaptureAndSaveScreenshot();
 
-    private void CaptureAndSaveScreenshot(bool promptSave)
+    private void CaptureAndSaveScreenshot()
     {
         try
         {
-            var visual = (Visual)Content;
-            int w = Math.Max(1, (int)ActualWidth);
-            int h = Math.Max(1, (int)ActualHeight);
-            var rtb = new System.Windows.Media.Imaging.RenderTargetBitmap(w, h, 96, 96, PixelFormats.Pbgra32);
-            rtb.Render(visual);
-
-            // Copy directly to Clipboard so user can Ctrl+V immediately (works even when elevated!)
-            Clipboard.SetImage(rtb);
-
-            string shotsDir = Path.Combine(DataPaths.DataDirectory, "screenshots");
-            Directory.CreateDirectory(shotsDir);
-            string filePath = Path.Combine(shotsDir, $"NetLimiterPro_{DateTime.Now:yyyyMMdd_HHmmss}.png");
-
-            if (promptSave)
+            string filePath = Path.Combine(DataPaths.DataDirectory, "screenshots", $"NetLimiterPro_{DateTime.Now:yyyyMMdd_HHmmss_fffffff}.png");
+            var bitmap = WindowScreenshot.Save((FrameworkElement)Content, filePath);
+            string message;
+            try
             {
-                var dlg = new SaveFileDialog { Filter = "PNG Image (*.png)|*.png", FileName = Path.GetFileName(filePath) };
-                if (dlg.ShowDialog() != true) return;
-                filePath = dlg.FileName;
+                Clipboard.SetImage(bitmap);
+                message = $"Copied to clipboard and saved to {filePath}";
             }
-
-            var enc = new System.Windows.Media.Imaging.PngBitmapEncoder();
-            enc.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(rtb));
-            using (var fs = File.Create(filePath)) enc.Save(fs);
-
-            ShowTrayBalloon("Screenshot Captured", $"Copied to Clipboard & saved:\n{filePath}");
-            StatusEngineText.Text = $"Screenshot copied to Clipboard & saved ({Path.GetFileName(filePath)})";
+            catch (System.Runtime.InteropServices.ExternalException)
+            {
+                message = $"Saved to {filePath}. The clipboard is busy.";
+            }
+            StatusEngineText.Text = message;
+            ShowTrayBalloon("Screenshot saved", message);
         }
         catch (Exception ex)
         {

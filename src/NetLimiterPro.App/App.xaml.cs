@@ -78,16 +78,7 @@ public partial class App : Application
                 await Task.Delay(3200);
                 try
                 {
-                    var visual = (System.Windows.Media.Visual)_mainWindow.Content;
-                    int w = Math.Max(1, (int)_mainWindow.ActualWidth);
-                    int h = Math.Max(1, (int)_mainWindow.ActualHeight);
-                    var rtb = new System.Windows.Media.Imaging.RenderTargetBitmap(w, h, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
-                    rtb.Render(visual);
-                    var enc = new System.Windows.Media.Imaging.PngBitmapEncoder();
-                    enc.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(rtb));
-                    System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(screenshotPath)!);
-                    using var fs = System.IO.File.Create(screenshotPath);
-                    enc.Save(fs);
+                    WindowScreenshot.Save((FrameworkElement)_mainWindow.Content, screenshotPath);
                 }
                 catch (Exception ex) { LogError("Screenshot", ex); }
                 ShutdownCleanly();

@@ -248,6 +248,50 @@ try
     Assert(Math.Abs(b1 - 100_000) < 1 && Math.Abs(b2 - 100_000) < 1 && Math.Abs(b3 - 100_000) < 1 && b4 == 0,
         $"RollingRateWindow smooths bursty YouTube chunks cleanly (b1={b1:F0}, b2={b2:F0}, b3={b3:F0}, b4={b4:F0})");
 
+    // Browser HTTPS and QUIC can use the same numeric port as an unrelated kernel socket.
+    const int browserPid = 7312, localPort = 50443;
+    var clientIp = IPAddress.Parse("192.0.2.10");
+    var websiteIp = IPAddress.Parse("203.0.113.12");
+    var tcpRow = new RawConnectionEntry { Protocol = ProtocolType.TCP, LocalIp = clientIp, LocalPort = localPort,
+        RemoteIp = websiteIp, RemotePort = 443, Pid = browserPid };
+    var udpRow = new RawConnectionEntry { Protocol = ProtocolType.UDP, LocalIp = IPAddress.Any, LocalPort = localPort, Pid = browserPid };
+    var owners = new SocketOwnerTable([tcpRow, tcpRow with { RemotePort = 445, Pid = 4 },
+        udpRow, udpRow with { LocalIp = IPAddress.IPv6Any, Pid = 4 }]);
+    string https = NetworkMonitorService.MakeFlowKey(ProtocolType.TCP, clientIp.ToString(), localPort, websiteIp.ToString(), 443);
+    Assert(owners.Lookup(ProtocolType.TCP, https, clientIp.ToString(), localPort) == browserPid, "HTTPS uses exact TCP endpoints");
+    Assert(owners.Lookup(ProtocolType.TCP, "other flow", clientIp.ToString(), localPort) == 0, "Unknown TCP peer cannot inherit a port owner");
+    Assert(owners.Lookup(ProtocolType.UDP, "", clientIp.ToString(), localPort) == browserPid, "QUIC wildcard bind resolves the IPv4 browser PID");
+    Assert(owners.Lookup(ProtocolType.UDP, "", "2001:db8::1", localPort) == 4, "IPv6 kernel bind remains separate");
+    var shared = new SocketOwnerTable([udpRow, udpRow with { Pid = 4 }]);
+    Assert(shared.Lookup(ProtocolType.UDP, "", clientIp.ToString(), localPort) == 0, "Shared UDP bind requires flow evidence");
+
+    var resolver = new ProcessMetadataResolver();
+    var unresolved = resolver.Resolve(0);
+    var kernel = resolver.Resolve(4);
+    Assert(unresolved.AppKey != kernel.AppKey, "Unresolved traffic has a distinct identity from NT Kernel");
+    using (var accounting = new NetworkMonitorService(cfg, db))
+    {
+        var edge = new ProcessMetadata { Pid = browserPid, ProcessName = "msedge", DisplayName = "Microsoft Edge", ExePath = @"C:\Test\msedge.exe" };
+        void Receive(ProcessMetadata process, int bytes) => accounting.RecordTrafficPacket(process, https, ProtocolType.TCP,
+            clientIp.ToString(), localPort, websiteIp.ToString(), 443, NetworkZone.Internet, "Internet", TrafficDirection.Inbound, bytes, "Allowed");
+        Receive(unresolved, 1000);
+        accounting.BuildSnapshotAndTick(1);
+        accounting.FlushStatsAndHistoryToDatabase();
+        Receive(edge, 700);
+        var snap = accounting.BuildSnapshotAndTick(1);
+        Assert(snap.Apps.Single(a => a.AppKey == edge.AppKey).SessionDownloadBytes == 1700, "Late Edge owner receives first and subsequent bytes exactly once");
+        accounting.FlushStatsAndHistoryToDatabase();
+        Assert(db.GetTodayTotalsByApp()[edge.ExePath].Dl == 1700, "Edge owns pending bytes even across a statistics flush");
+    }
+
+    using (var socket = new System.Net.Sockets.UdpClient(new IPEndPoint(IPAddress.Any, 0)))
+    {
+        int boundPort = ((IPEndPoint)socket.Client.LocalEndPoint!).Port;
+        var liveOwners = new SocketOwnerTable(IpHelperNative.GetAllActiveConnections());
+        Assert(liveOwners.Lookup(ProtocolType.UDP, "", clientIp.ToString(), boundPort) == Environment.ProcessId,
+            "A real Windows UDP wildcard socket resolves to its process");
+    }
+
     // 8. Live IPHelper OS connection scan + Remote Admin HTTP API test
     var liveConns = IpHelperNative.GetAllActiveConnections();
     Assert(liveConns.Count >= 0, $"IpHelperNative live OS socket scan succeeded ({liveConns.Count} connections found)");
