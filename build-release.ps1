@@ -1,8 +1,7 @@
 ﻿$ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $releaseRoot = Join-Path $root "Release"
-$appOutDir = Join-Path $releaseRoot "NetLimiterPro-Portable"
-$stageDir = Join-Path $root "obj\release-stage\NetLimiterPro-Portable"
+$stageDir = Join-Path $root "obj\release-stage\app"
 $payloadZip = Join-Path $root "src\NetLimiterPro.Installer\Payload\payload.zip"
 $installerOut = Join-Path $root "src\NetLimiterPro.Installer\bin\Release\publish"
 $localNuget = Join-Path $env:USERPROFILE ".nuget\packages"
@@ -39,14 +38,11 @@ New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "Data\logs") | Ou
 # Remove any leftover pdb files
 Get-ChildItem $stageDir -Filter *.pdb | Remove-Item -Force -ErrorAction SilentlyContinue
 
-Write-Host "=== 3. Creating Embedded Installer Payload & Portable Release ZIP ===" -ForegroundColor Cyan
+Write-Host "=== 3. Creating Embedded Installer Payload ZIP ===" -ForegroundColor Cyan
 if (Test-Path $payloadZip) { Remove-Item $payloadZip -Force }
-$portableZip = Join-Path $releaseRoot "NetLimiterPro-Portable-win-x64.zip"
-if (Test-Path $portableZip) { Remove-Item $portableZip -Force }
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [System.IO.Compression.ZipFile]::CreateFromDirectory($stageDir, $payloadZip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
-Copy-Item $payloadZip $portableZip -Force
-Write-Host "Payload & Portable ZIP created: $((Get-Item $payloadZip).Length) bytes"
+Write-Host "Embedded payload ZIP created: $((Get-Item $payloadZip).Length) bytes"
 
 Write-Host "=== 4. Publishing Windows Installer (NetLimiterPro-Setup.exe) ===" -ForegroundColor Cyan
 if (Test-Path $installerOut) { Remove-Item $installerOut -Recurse -Force }
@@ -72,46 +68,20 @@ if ($scMode) {
 if ($LASTEXITCODE -ne 0) { throw "Publish NetLimiterPro.Installer failed!" }
 
 Copy-Item (Join-Path $installerOut "NetLimiterPro-Setup.exe") (Join-Path $releaseRoot "NetLimiterPro-Setup.exe") -Force
-
-Write-Host "=== 5. Updating Release\NetLimiterPro-Portable (preserving Data\) ===" -ForegroundColor Cyan
-New-Item -ItemType Directory -Force -Path $appOutDir, (Join-Path $appOutDir "Data\logs") | Out-Null
-try {
-    Get-ChildItem $stageDir -File | ForEach-Object {
-        Copy-Item $_.FullName (Join-Path $appOutDir $_.Name) -Force
-    }
-    Write-Host "Updated $appOutDir successfully." -ForegroundColor Green
-} catch {
-    Write-Warning "Could not overwrite running files in $appOutDir ($($_.Exception.Message)). NetLimiterPro-Setup.exe and NetLimiterPro-Portable-win-x64.zip are fully up to date."
-}
-
-# Preserve existing Data\ from legacy folder if present and target Data is empty
-$dataDir = Join-Path $appOutDir "Data"
-$legacyData = Join-Path $releaseRoot "NetLimiterPro-App\Data"
-if ((Test-Path $legacyData) -and !(Test-Path (Join-Path $dataDir "stats.db"))) {
-    Get-ChildItem $legacyData -File -ErrorAction SilentlyContinue | ForEach-Object {
-        try { Copy-Item $_.FullName $dataDir -Force } catch {}
-    }
-}
+if (Test-Path (Join-Path $root "obj\release-stage")) { Remove-Item (Join-Path $root "obj\release-stage") -Recurse -Force }
 
 # Create README.txt in Release folder
 @"
-NetLimiter Pro 5.7.1 — Windows Desktop Application & Installer
-============================================================
+NetLimiter Pro 5.7.2 — Windows Desktop Application & Installer
+==============================================================
 
 CONTENTS OF THIS RELEASE FOLDER:
 1. NetLimiterPro-Setup.exe
    -> Standard Windows Setup Wizard (.exe).
-      Double-click to install NetLimiter Pro into Program Files, create Desktop &
+      Double-click to install or upgrade NetLimiter Pro into Program Files, create Desktop &
       Start Menu shortcuts (auto-elevated for kernel packet shaping), configure
       the Data directory, optionally install the Windows Background Service, and
       register an Uninstaller in Windows Settings -> Apps -> Installed apps.
-
-2. NetLimiterPro-App\
-   -> Ready-to-run Windows Application folder containing:
-      - NetLimiterPro.exe      (Main Desktop Application)
-      - WinDivert.dll          (WinDivert 2.2.2 library)
-      - WinDivert64.sys        (Microsoft-signed WinDivert 2.2.2 kernel driver)
-      - Data\                  (Config, Rules, Filters, Zones, SQLite Stats DB & Logs)
 
 REQUIREMENTS:
 - Windows 10 or Windows 11 (64-bit x64)
@@ -135,5 +105,3 @@ INCLUDED PRO FEATURES:
 
 Write-Host "`n=== BUILD COMPLETE ===" -ForegroundColor Green
 Get-ChildItem $releaseRoot | Select-Object Name, Length
-Write-Host "`n--- NetLimiterPro-App contents ---" -ForegroundColor Cyan
-Get-ChildItem $appOutDir | Select-Object Name, Length

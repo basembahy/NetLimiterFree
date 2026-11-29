@@ -28,7 +28,8 @@ public partial class UpdateDialog : Window
         TxtVersions.Text = $"Installed: v{update.CurrentVersion}   →   New: v{update.LatestVersion}" +
                            (chosenAsset != null ? $"   ({FormatHelper.FormatBytes(chosenAsset.Size)})" : "");
 
-        TxtModeInfo.Text = installed
+        bool isInstaller = chosenAsset?.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) == true || installed;
+        TxtModeInfo.Text = isInstaller
             ? "Do you want to download and run the new Setup Installer now? Your saved rules, filters, quotas, and statistics database will be kept."
             : "Do you want to download and apply this Portable update now? NetLimiter Pro will replace the binaries automatically while preserving your Data folder, then restart.";
 

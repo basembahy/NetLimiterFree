@@ -2,6 +2,8 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using Microsoft.Win32;
 
 namespace NetLimiterPro.Installer;
@@ -22,14 +24,18 @@ public class SetupEngine
 {
     private const string UninstallRegKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\NetLimiterPro";
     private const string PayloadResourceName = "NetLimiterPro.Installer.Payload.payload.zip";
+    private const int MOVEFILE_DELAY_UNTIL_REBOOT = 0x00000004;
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool MoveFileEx(string lpExistingFileName, string? lpNewFileName, int dwFlags);
 
     public void Install(InstallOptions opts, Action<int> progress, Action<string> log)
     {
         log($"Preparing installation to: {opts.InstallDir}");
         progress(5);
 
-        // Stop any running instances first
-        StopRunningInstances(log);
+        // Stop any running instances, Windows service, and unload the WinDivert kernel driver so WinDivert64.sys is unlocked
+        StopRunningInstancesAndDrivers(opts.InstallDir, log);
         progress(15);
 
         Directory.CreateDirectory(opts.InstallDir);
@@ -68,8 +74,7 @@ public class SetupEngine
                 }
 
                 Directory.CreateDirectory(Path.GetDirectoryName(destPath)!);
-                entry.ExtractToFile(destPath, overwrite: true);
-                log($"Installed: {relative}");
+                ExtractEntrySafely(entry, destPath, relative, log);
                 done++;
                 progress(15 + (int)(done * 55.0 / total));
             }
@@ -88,14 +93,13 @@ public class SetupEngine
         log($"Configured Data Directory: {opts.DataDir}");
         progress(75);
 
-        // Copy installer itself as Uninstall.exe
+        // Copy installer itself as Uninstall.exe (safely handles locked previous Uninstall.exe)
         string uninstallExe = Path.Combine(opts.InstallDir, "Uninstall.exe");
         string selfExe = Environment.ProcessPath ?? "";
         if (!string.IsNullOrEmpty(selfExe) && File.Exists(selfExe) &&
             !string.Equals(Path.GetFullPath(selfExe), Path.GetFullPath(uninstallExe), StringComparison.OrdinalIgnoreCase))
         {
-            File.Copy(selfExe, uninstallExe, overwrite: true);
-            log("Installed Uninstall.exe");
+            CopyFileSafely(selfExe, uninstallExe, "Uninstall.exe", log);
         }
         progress(80);
 
@@ -163,8 +167,8 @@ public class SetupEngine
             {
                 long sizeKb = Directory.GetFiles(opts.InstallDir, "*", SearchOption.AllDirectories).Sum(f => new FileInfo(f).Length) / 1024;
                 using var key = Registry.LocalMachine.CreateSubKey(UninstallRegKey);
-                key.SetValue("DisplayName", "NetLimiter Pro 5.7.1");
-                key.SetValue("DisplayVersion", "5.7.1");
+                key.SetValue("DisplayName", "NetLimiter Pro 5.7.2");
+                key.SetValue("DisplayVersion", "5.7.2");
                 key.SetValue("Publisher", "NetLimiter Pro");
                 key.SetValue("InstallLocation", opts.InstallDir);
                 key.SetValue("DisplayIcon", mainExe);
@@ -253,6 +257,165 @@ public class SetupEngine
         log("NetLimiter Pro has been uninstalled cleanly.");
     }
 
+    private static void StopRunningInstancesAndDrivers(string installDir, Action<string> log)
+    {
+        // 1. Stop Windows service first (if installed) so it doesn't hold NetLimiterPro.exe or WinDivert open
+        RunCommand("sc", "stop \"NetLimiterProService\"");
+
+        // 2. Stop all running NetLimiterPro desktop processes
+        StopRunningInstances(log);
+
+        // 3. Stop & unload the WinDivert kernel driver so WinDivert64.sys is released by the OS kernel
+        StopWinDivertDriver(log);
+
+        // 4. Clean up any old backup files left from prior upgrades
+        if (Directory.Exists(installDir))
+        {
+            try
+            {
+                foreach (var oldFile in Directory.GetFiles(installDir, "*.old.*"))
+                {
+                    try { File.Delete(oldFile); } catch { }
+                }
+            }
+            catch { }
+        }
+    }
+
+    private static void StopWinDivertDriver(Action<string> log)
+    {
+        if (!IsServiceRunning("WinDivert")) return;
+
+        log("Unloading WinDivert kernel driver for upgrade...");
+        RunCommand("sc", "stop \"WinDivert\"");
+
+        for (int i = 0; i < 12; i++)
+        {
+            if (!IsServiceRunning("WinDivert"))
+            {
+                log("WinDivert kernel driver unloaded cleanly.");
+                return;
+            }
+            Thread.Sleep(300);
+        }
+    }
+
+    private static bool IsServiceRunning(string serviceName)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo("sc", $"query \"{serviceName}\"")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            using var p = Process.Start(psi);
+            if (p == null) return false;
+            string output = p.StandardOutput.ReadToEnd();
+            p.WaitForExit(3000);
+            return output.Contains("RUNNING", StringComparison.OrdinalIgnoreCase) ||
+                   output.Contains("STOP_PENDING", StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+
+    private static void ExtractEntrySafely(ZipArchiveEntry entry, string destPath, string relative, Action<string> log)
+    {
+        // Fast path: if the target binary (e.g. signed WinDivert64.sys / WinDivert.dll) is already byte-for-byte identical,
+        // skip rewriting it entirely so a kernel-mapped driver file can never fail an upgrade!
+        if (File.Exists(destPath) && IsEntryIdenticalToFile(entry, destPath))
+        {
+            log($"Already up-to-date (unchanged): {relative}");
+            return;
+        }
+
+        // Retry loop for transient antivirus / OS handle release delays
+        for (int attempt = 0; attempt < 8; attempt++)
+        {
+            try
+            {
+                entry.ExtractToFile(destPath, overwrite: true);
+                log($"Installed: {relative}");
+                return;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (attempt == 0 && (destPath.EndsWith(".sys", StringComparison.OrdinalIgnoreCase) ||
+                                     destPath.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)))
+                {
+                    StopWinDivertDriver(log);
+                }
+                if (attempt < 7)
+                {
+                    Thread.Sleep(350);
+                    continue;
+                }
+            }
+        }
+
+        // Final Windows-native fallback: rename locked in-use binary out of the way, write new binary, delete old on reboot
+        string backupPath = $"{destPath}.old.{Environment.ProcessId}";
+        try { if (File.Exists(backupPath)) File.Delete(backupPath); } catch { }
+        File.Move(destPath, backupPath, overwrite: true);
+        MoveFileEx(backupPath, null, MOVEFILE_DELAY_UNTIL_REBOOT);
+        entry.ExtractToFile(destPath, overwrite: true);
+        log($"Installed (replaced in-use file; old version queued for cleanup on reboot): {relative}");
+    }
+
+    private static void CopyFileSafely(string srcPath, string destPath, string label, Action<string> log)
+    {
+        for (int attempt = 0; attempt < 6; attempt++)
+        {
+            try
+            {
+                File.Copy(srcPath, destPath, overwrite: true);
+                log($"Installed: {label}");
+                return;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (attempt < 5)
+                {
+                    Thread.Sleep(300);
+                    continue;
+                }
+            }
+        }
+
+        string backupPath = $"{destPath}.old.{Environment.ProcessId}";
+        try { if (File.Exists(backupPath)) File.Delete(backupPath); } catch { }
+        File.Move(destPath, backupPath, overwrite: true);
+        MoveFileEx(backupPath, null, MOVEFILE_DELAY_UNTIL_REBOOT);
+        File.Copy(srcPath, destPath, overwrite: true);
+        log($"Installed (replaced in-use file): {label}");
+    }
+
+    private static bool IsEntryIdenticalToFile(ZipArchiveEntry entry, string existingPath)
+    {
+        try
+        {
+            var fi = new FileInfo(existingPath);
+            if (!fi.Exists || fi.Length != entry.Length)
+                return false;
+
+            byte[] entryHash;
+            using (var es = entry.Open())
+                entryHash = SHA256.HashData(es);
+
+            byte[] fileHash;
+            using (var fs = new FileStream(existingPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                fileHash = SHA256.HashData(fs);
+
+            return entryHash.AsSpan().SequenceEqual(fileHash);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static void StopRunningInstances(Action<string> log)
     {
         foreach (var proc in Process.GetProcessesByName("NetLimiterPro"))
@@ -261,7 +424,7 @@ public class SetupEngine
             {
                 log($"Stopping running NetLimiterPro (PID {proc.Id})...");
                 proc.Kill();
-                proc.WaitForExit(3000);
+                proc.WaitForExit(5000);
             }
             catch { }
         }

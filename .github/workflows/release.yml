@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to attach binaries to (e.g. v5.7.1)'
+        description: 'Release tag to attach binaries to (e.g. v5.7.2)'
         required: false
-        default: 'v5.7.1'
+        default: 'v5.7.2'
 
 permissions:
   contents: write
@@ -34,18 +34,17 @@ jobs:
           dotnet build NetLimiterPro.sln -c Release --no-restore
           dotnet run --project tests/NetLimiterPro.Tests/NetLimiterPro.Tests.csproj -c Release --no-build
 
-      - name: Publish Portable App & Windows Setup Installer (Self-Contained Win-x64)
+      - name: Publish Windows Setup Installer (Self-Contained Win-x64)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $root = $PWD.Path
           $releaseDir = Join-Path $root "Release"
-          $appDir = Join-Path $releaseDir "NetLimiterPro-Portable"
+          $stageDir = Join-Path $root "obj\release-stage\app"
           $payloadZip = Join-Path $root "src\NetLimiterPro.Installer\Payload\payload.zip"
-          $portableZip = Join-Path $releaseDir "NetLimiterPro-Portable-win-x64.zip"
           $installerOut = Join-Path $root "src\NetLimiterPro.Installer\bin\Release\publish"
 
-          New-Item -ItemType Directory -Force -Path $appDir, (Split-Path $payloadZip -Parent), (Join-Path $appDir "Data\logs") | Out-Null
+          New-Item -ItemType Directory -Force -Path $releaseDir, $stageDir, (Split-Path $payloadZip -Parent), (Join-Path $stageDir "Data\logs") | Out-Null
 
           dotnet publish src/NetLimiterPro.App/NetLimiterPro.App.csproj `
             -c Release -r win-x64 --self-contained true `
@@ -53,17 +52,16 @@ jobs:
             -p:IncludeNativeLibrariesForSelfExtract=true `
             -p:EnableCompressionInSingleFile=true `
             -p:DebugType=none -p:DebugSymbols=false `
-            -o $appDir
+            -o $stageDir
 
-          Copy-Item "native\windivert\WinDivert-2.2.2-A\x64\WinDivert.dll" $appDir -Force
-          Copy-Item "native\windivert\WinDivert-2.2.2-A\x64\WinDivert64.sys" $appDir -Force
-          Copy-Item "native\windivert\WinDivert-2.2.2-A\LICENSE" (Join-Path $appDir "WinDivert-LICENSE.txt") -Force
-          Get-ChildItem $appDir -Filter *.pdb | Remove-Item -Force -ErrorAction SilentlyContinue
+          Copy-Item "native\windivert\WinDivert-2.2.2-A\x64\WinDivert.dll" $stageDir -Force
+          Copy-Item "native\windivert\WinDivert-2.2.2-A\x64\WinDivert64.sys" $stageDir -Force
+          Copy-Item "native\windivert\WinDivert-2.2.2-A\LICENSE" (Join-Path $stageDir "WinDivert-LICENSE.txt") -Force
+          Get-ChildItem $stageDir -Filter *.pdb | Remove-Item -Force -ErrorAction SilentlyContinue
 
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           if (Test-Path $payloadZip) { Remove-Item $payloadZip -Force }
-          [System.IO.Compression.ZipFile]::CreateFromDirectory($appDir, $payloadZip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
-          Copy-Item $payloadZip $portableZip -Force
+          [System.IO.Compression.ZipFile]::CreateFromDirectory($stageDir, $payloadZip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
 
           dotnet publish src/NetLimiterPro.Installer/NetLimiterPro.Installer.csproj `
             -c Release -r win-x64 --self-contained true `
@@ -82,31 +80,28 @@ jobs:
         shell: pwsh
         run: |
           $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ inputs.tag }}" }
-          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "v5.7.1" }
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "v5.7.2" }
 
           $notes = @"
-          ### Direct Downloads (Windows 10 / 11 x64 — Self-Contained, No Prerequisites)
+          ### Direct Download (Windows 10 / 11 x64 — Self-Contained, No Prerequisites)
 
-          * **Windows Installer (Recommended):** ``NetLimiterPro-Setup.exe`` — Standard Setup Wizard with Desktop & Start Menu shortcuts, automatic background startup on boot, and Windows Installed Apps uninstaller.
-          * **Portable Edition:** ``NetLimiterPro-Portable-win-x64.zip`` — Extract anywhere and run ``NetLimiterPro.exe`` (automatically minimizes to tray & starts on Windows boot).
+          * **Windows Installer:** ``NetLimiterPro-Setup.exe`` — Standard Setup Wizard with Desktop & Start Menu shortcuts, automatic background startup on boot, seamless in-place upgrades preserving your data, and Windows Installed Apps uninstaller.
 
           ### What's New in $tag
-          * Edge HTTPS and HTTP/3 traffic is matched using the connection or bound UDP address and port. Pending bytes follow the resolved process. Standard monitor mode shows adapter totals and available connections.
-          * Print Screen remains available for Windows capture. Ctrl+Shift+S and the camera button save a DPI-aware PNG even when the clipboard is busy.
+          * **Fixed In-App Update / Upgrade Failure (`WinDivert64.sys` in-use error):** Setup Wizard now stops `NetLimiterProService` and unloads the `WinDivert` kernel driver before extracting files, skips rewriting unchanged identical signed driver binaries (SHA-256 verified), retries transient locks, and uses safe atomic rename + reboot cleanup fallback if any file remains locked.
+          * Includes all v5.7.x fixes: Edge/Chrome HTTPS & HTTP/3 QUIC traffic ownership, DPI-aware screenshot capture (`Ctrl+Shift+S` & camera button), smooth rate reporting, and live 5-second auto-refreshing Stats.
           "@
 
           $exists = gh release view $tag 2>$null
           if ($LASTEXITCODE -ne 0) {
             gh release create $tag `
               "Release/NetLimiterPro-Setup.exe" `
-              "Release/NetLimiterPro-Portable-win-x64.zip" `
               --title "NetLimiter Free $tag (Windows x64)" `
               --notes $notes `
               --latest
           } else {
             gh release upload $tag `
               "Release/NetLimiterPro-Setup.exe" `
-              "Release/NetLimiterPro-Portable-win-x64.zip" `
               --clobber
             gh release edit $tag --draft=false --latest --title "NetLimiter Free $tag (Windows x64)" --notes $notes
           }

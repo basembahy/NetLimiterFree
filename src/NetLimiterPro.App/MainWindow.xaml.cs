@@ -289,7 +289,7 @@ public partial class MainWindow : Window
         {
             _trayIcon = new WinForms.NotifyIcon
             {
-                Text = "NetLimiter Pro 5.7.1",
+                Text = "NetLimiter Pro 5.7.2",
                 Visible = true
             };
 
