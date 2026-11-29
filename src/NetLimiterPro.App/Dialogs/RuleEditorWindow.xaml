@@ -1,0 +1,204 @@
+<Window x:Class="NetLimiterPro.App.Dialogs.RuleEditorWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Rule Editor — NetLimiter Pro"
+        Width="580" Height="640" WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
+        Background="{DynamicResource AppBgBrush}" Foreground="{DynamicResource TextPrimaryBrush}">
+  <Grid Margin="16">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="*"/>
+      <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+
+    <DockPanel Margin="0,0,0,12">
+      <StackPanel>
+        <TextBlock Text="Rule Editor" FontSize="17" FontWeight="Bold"/>
+        <TextBlock Text="Configure Bandwidth Limit, Firewall Blocker, Traffic Priority, Data Quota &amp; Schedule"
+                   FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}"/>
+      </StackPanel>
+      <CheckBox x:Name="ChkEnabled" Content="Rule Enabled" IsChecked="True" FontWeight="SemiBold"
+                HorizontalAlignment="Right" VerticalAlignment="Center"/>
+    </DockPanel>
+
+    <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+      <StackPanel>
+        <!-- General & Target -->
+        <Border Style="{StaticResource CardBorder}" Margin="0,0,0,10">
+          <Grid>
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="125"/>
+              <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+            <Grid.RowDefinitions>
+              <RowDefinition Height="32"/>
+              <RowDefinition Height="32"/>
+              <RowDefinition Height="32"/>
+              <RowDefinition Height="32"/>
+              <RowDefinition Height="32"/>
+              <RowDefinition Height="32"/>
+            </Grid.RowDefinitions>
+
+            <TextBlock Text="Rule Name:" VerticalAlignment="Center" Foreground="{DynamicResource TextSecondaryBrush}"/>
+            <TextBox x:Name="TxtName" Grid.Column="1" VerticalAlignment="Center"/>
+
+            <TextBlock Grid.Row="1" Text="Rule Type:" VerticalAlignment="Center" Foreground="{DynamicResource TextSecondaryBrush}"/>
+            <ComboBox x:Name="CmbRuleType" Grid.Row="1" Grid.Column="1" VerticalAlignment="Center" SelectionChanged="CmbRuleType_Changed">
+              <ComboBoxItem Content="Limit (Bandwidth Cap)" Tag="Limit"/>
+              <ComboBoxItem Content="Blocker (Firewall)" Tag="Blocker"/>
+              <ComboBoxItem Content="Priority (QoS)" Tag="Priority"/>
+              <ComboBoxItem Content="Quota (Data Cap)" Tag="Quota"/>
+            </ComboBox>
+
+            <TextBlock Grid.Row="2" Text="Direction / Zone:" VerticalAlignment="Center" Foreground="{DynamicResource TextSecondaryBrush}"/>
+            <Grid Grid.Row="2" Grid.Column="1">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="8"/>
+                <ColumnDefinition Width="*"/>
+              </Grid.ColumnDefinitions>
+              <ComboBox x:Name="CmbDirection" VerticalAlignment="Center">
+                <ComboBoxItem Content="Inbound (Download)" Tag="Inbound"/>
+                <ComboBoxItem Content="Outbound (Upload)" Tag="Outbound"/>
+                <ComboBoxItem Content="Both (In &amp; Out)" Tag="Both"/>
+              </ComboBox>
+              <ComboBox x:Name="CmbZone" Grid.Column="2" VerticalAlignment="Center"/>
+            </Grid>
+
+            <TextBlock Grid.Row="3" Text="Application:" VerticalAlignment="Center" Foreground="{DynamicResource TextSecondaryBrush}"/>
+            <DockPanel Grid.Row="3" Grid.Column="1" VerticalAlignment="Center">
+              <Button Content="Browse..." Style="{StaticResource FlatButtonStyle}" DockPanel.Dock="Right" Margin="6,0,0,0" Click="BtnBrowseApp_Click"/>
+              <CheckBox x:Name="ChkGlobal" Content="All Apps" DockPanel.Dock="Right" Margin="6,0,0,0" Checked="ChkGlobal_Changed" Unchecked="ChkGlobal_Changed"/>
+              <TextBox x:Name="TxtAppPath" ToolTip="Full .exe path or wildcard (leave blank for filter-only)"/>
+            </DockPanel>
+
+            <TextBlock Grid.Row="4" Text="Custom Filter:" VerticalAlignment="Center" Foreground="{DynamicResource TextSecondaryBrush}"/>
+            <ComboBox x:Name="CmbFilter" Grid.Row="4" Grid.Column="1" VerticalAlignment="Center"/>
+
+            <TextBlock Grid.Row="5" Text="Remote IP / Port:" VerticalAlignment="Center" Foreground="{DynamicResource TextSecondaryBrush}"/>
+            <Grid Grid.Row="5" Grid.Column="1">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="2*"/>
+                <ColumnDefinition Width="8"/>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="8"/>
+                <ColumnDefinition Width="*"/>
+              </Grid.ColumnDefinitions>
+              <TextBox x:Name="TxtRemoteIp" VerticalAlignment="Center" ToolTip="Optional IP, CIDR (1.2.3.0/24), or Range"/>
+              <TextBox x:Name="TxtRemotePort" Grid.Column="2" VerticalAlignment="Center" ToolTip="Optional Port (e.g. 443)"/>
+              <ComboBox x:Name="CmbProtocol" Grid.Column="4" VerticalAlignment="Center">
+                <ComboBoxItem Content="Any" Tag="Any"/>
+                <ComboBoxItem Content="TCP" Tag="TCP"/>
+                <ComboBoxItem Content="UDP" Tag="UDP"/>
+                <ComboBoxItem Content="ICMP" Tag="ICMP"/>
+              </ComboBox>
+            </Grid>
+          </Grid>
+        </Border>
+
+        <!-- Dynamic Action Settings -->
+        <Border Style="{StaticResource CardBorder}" Margin="0,0,0,10">
+          <StackPanel>
+            <TextBlock Text="Rule Action &amp; Parameters" FontWeight="SemiBold" Margin="0,0,0,8"/>
+
+            <!-- Limit Panel -->
+            <StackPanel x:Name="PnlLimit" Orientation="Horizontal">
+              <TextBlock Text="Max Speed Limit:" Width="125" VerticalAlignment="Center" Foreground="{DynamicResource TextSecondaryBrush}"/>
+              <TextBox x:Name="TxtLimitVal" Width="110" Text="500"/>
+              <ComboBox x:Name="CmbLimitUnit" Width="95" Margin="8,0,0,0">
+                <ComboBoxItem Content="KB/s" IsSelected="True"/>
+                <ComboBoxItem Content="MB/s"/>
+                <ComboBoxItem Content="B/s"/>
+                <ComboBoxItem Content="Kbps"/>
+                <ComboBoxItem Content="Mbps"/>
+              </ComboBox>
+            </StackPanel>
+
+            <!-- Blocker Panel -->
+            <StackPanel x:Name="PnlBlocker" Orientation="Horizontal" Visibility="Collapsed">
+              <TextBlock Text="Firewall Action:" Width="125" VerticalAlignment="Center" Foreground="{DynamicResource TextSecondaryBrush}"/>
+              <ComboBox x:Name="CmbBlockerAction" Width="210">
+                <ComboBoxItem Content="Deny (Block Traffic)" Tag="Deny" IsSelected="True"/>
+                <ComboBoxItem Content="Allow (Permit Traffic)" Tag="Allow"/>
+                <ComboBoxItem Content="Ask (Prompt User Popup)" Tag="Ask"/>
+              </ComboBox>
+            </StackPanel>
+
+            <!-- Priority Panel -->
+            <StackPanel x:Name="PnlPriority" Orientation="Horizontal" Visibility="Collapsed">
+              <TextBlock Text="Traffic Priority:" Width="125" VerticalAlignment="Center" Foreground="{DynamicResource TextSecondaryBrush}"/>
+              <ComboBox x:Name="CmbPriority" Width="210">
+                <ComboBoxItem Content="Critical (Highest QoS)" Tag="Critical"/>
+                <ComboBoxItem Content="High" Tag="High"/>
+                <ComboBoxItem Content="Normal" Tag="Normal" IsSelected="True"/>
+                <ComboBoxItem Content="Low (Background)" Tag="Low"/>
+              </ComboBox>
+            </StackPanel>
+
+            <!-- Quota Panel -->
+            <StackPanel x:Name="PnlQuota" Visibility="Collapsed">
+              <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                <TextBlock Text="Data Cap Volume:" Width="125" VerticalAlignment="Center" Foreground="{DynamicResource TextSecondaryBrush}"/>
+                <TextBox x:Name="TxtQuotaVal" Width="100" Text="5"/>
+                <ComboBox x:Name="CmbQuotaUnit" Width="80" Margin="8,0,0,0">
+                  <ComboBoxItem Content="MB"/>
+                  <ComboBoxItem Content="GB" IsSelected="True"/>
+                  <ComboBoxItem Content="TB"/>
+                </ComboBox>
+                <ComboBox x:Name="CmbQuotaPeriod" Width="120" Margin="8,0,0,0">
+                  <ComboBoxItem Content="Hourly" Tag="Hourly"/>
+                  <ComboBoxItem Content="Daily" Tag="Daily" IsSelected="True"/>
+                  <ComboBoxItem Content="Weekly" Tag="Weekly"/>
+                  <ComboBoxItem Content="Monthly" Tag="Monthly"/>
+                </ComboBox>
+              </StackPanel>
+              <StackPanel Orientation="Horizontal">
+                <TextBlock Text="When Exceeded:" Width="125" VerticalAlignment="Center" Foreground="{DynamicResource TextSecondaryBrush}"/>
+                <ComboBox x:Name="CmbQuotaAction" Width="180">
+                  <ComboBoxItem Content="Block Traffic" Tag="Block" IsSelected="True"/>
+                  <ComboBoxItem Content="Throttle to Fallback" Tag="ApplyLimit"/>
+                  <ComboBoxItem Content="Notify Only" Tag="NotifyOnly"/>
+                </ComboBox>
+                <TextBlock Text="Fallback (KB/s):" VerticalAlignment="Center" Margin="10,0,6,0" Foreground="{DynamicResource TextSecondaryBrush}"/>
+                <TextBox x:Name="TxtQuotaFallback" Width="70" Text="64"/>
+              </StackPanel>
+            </StackPanel>
+          </StackPanel>
+        </Border>
+
+        <!-- Rule Scheduler (Pro Feature) -->
+        <Border Style="{StaticResource CardBorder}">
+          <StackPanel>
+            <DockPanel Margin="0,0,0,8">
+              <TextBlock Text="Rule Scheduler (Pro)" FontWeight="SemiBold"/>
+              <CheckBox x:Name="ChkScheduleEnabled" Content="Activate rule only on schedule" HorizontalAlignment="Right"
+                        Checked="ChkSchedule_Changed" Unchecked="ChkSchedule_Changed"/>
+            </DockPanel>
+            <StackPanel x:Name="PnlSchedule" IsEnabled="False">
+              <WrapPanel Margin="0,0,0,8">
+                <CheckBox x:Name="ChkMon" Content="Mon" IsChecked="True" Margin="0,0,12,0"/>
+                <CheckBox x:Name="ChkTue" Content="Tue" IsChecked="True" Margin="0,0,12,0"/>
+                <CheckBox x:Name="ChkWed" Content="Wed" IsChecked="True" Margin="0,0,12,0"/>
+                <CheckBox x:Name="ChkThu" Content="Thu" IsChecked="True" Margin="0,0,12,0"/>
+                <CheckBox x:Name="ChkFri" Content="Fri" IsChecked="True" Margin="0,0,12,0"/>
+                <CheckBox x:Name="ChkSat" Content="Sat" IsChecked="True" Margin="0,0,12,0"/>
+                <CheckBox x:Name="ChkSun" Content="Sun" IsChecked="True"/>
+              </WrapPanel>
+              <StackPanel Orientation="Horizontal">
+                <TextBlock Text="Active Window (HH:mm):" VerticalAlignment="Center" Margin="0,0,10,0" Foreground="{DynamicResource TextSecondaryBrush}"/>
+                <TextBox x:Name="TxtStartTime" Width="72" Text="09:00"/>
+                <TextBlock Text="to" VerticalAlignment="Center" Margin="8,0"/>
+                <TextBox x:Name="TxtEndTime" Width="72" Text="18:00"/>
+              </StackPanel>
+            </StackPanel>
+          </StackPanel>
+        </Border>
+      </StackPanel>
+    </ScrollViewer>
+
+    <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
+      <Button Content="Cancel" Style="{StaticResource FlatButtonStyle}" Width="88" Margin="0,0,8,0" Click="BtnCancel_Click"/>
+      <Button Content="Save Rule" Style="{StaticResource PrimaryButtonStyle}" Width="110" Click="BtnSave_Click"/>
+    </StackPanel>
+  </Grid>
+</Window>

@@ -1,0 +1,241 @@
+using System.Net;
+using System.Net.Http;
+using System.Runtime.InteropServices;
+using NetLimiterPro.Core.Engine;
+using NetLimiterPro.Core.Models;
+using NetLimiterPro.Core.Native;
+using NetLimiterPro.Core.Remote;
+using NetLimiterPro.Core.Storage;
+using NetLimiterPro.Core.Utilities;
+
+int passed = 0;
+int failed = 0;
+
+void Assert(bool condition, string name)
+{
+    if (condition)
+    {
+        Console.WriteLine($"  [PASS] {name}");
+        passed++;
+    }
+    else
+    {
+        Console.WriteLine($"  [FAIL] {name}");
+        failed++;
+    }
+}
+
+Console.WriteLine("=== NetLimiter Pro Core Verification Suite ===\n");
+
+// 1. WinDivert ABI struct layout check (must match windivert.h!)
+Assert(Marshal.SizeOf<WinDivertNative.WINDIVERT_ADDRESS>() == 80,
+    $"WINDIVERT_ADDRESS exact ABI size == 80 bytes (actual: {Marshal.SizeOf<WinDivertNative.WINDIVERT_ADDRESS>()})");
+
+// 2. FormatHelper & Speed/Size Parsers
+Assert(FormatHelper.TryParseSpeedToBytesPerSec("500 KB/s", out long bps1) && bps1 == 500 * 1024, "Parse '500 KB/s'");
+Assert(FormatHelper.TryParseSpeedToBytesPerSec("2 MB/s", out long bps2) && bps2 == 2 * 1024 * 1024, "Parse '2 MB/s'");
+Assert(FormatHelper.TryParseSpeedToBytesPerSec("8 Mbps", out long bps3) && bps3 == 1_000_000, "Parse '8 Mbps' -> 1,000,000 B/s");
+Assert(FormatHelper.TryParseSizeToBytes("5 GB", out long sz1) && sz1 == 5L * 1024 * 1024 * 1024, "Parse '5 GB'");
+
+// 3. CIDR, Port Range & Zone Classification
+Assert(FormatHelper.IsIpInCidrOrRange(IPAddress.Parse("192.168.1.42"), "192.168.1.0/24"), "CIDR match 192.168.1.42 in 192.168.1.0/24");
+Assert(!FormatHelper.IsIpInCidrOrRange(IPAddress.Parse("192.168.2.1"), "192.168.1.0/24"), "CIDR non-match 192.168.2.1");
+Assert(FormatHelper.IsIpInCidrOrRange(IPAddress.Parse("10.0.0.50"), "10.0.0.1-10.0.0.100"), "IP range match");
+Assert(FormatHelper.IsPortInSpec(443, "80,443,8000-8080"), "Port spec exact match 443");
+Assert(FormatHelper.IsPortInSpec(8042, "80,443,8000-8080"), "Port spec range match 8042");
+Assert(!FormatHelper.IsPortInSpec(22, "80,443,8000-8080"), "Port spec non-match 22");
+
+var customZones = new List<CustomZone> { new() { Name = "VPN", Cidrs = new() { "10.8.0.0/24" } } };
+Assert(FormatHelper.ClassifyIpZone(IPAddress.Parse("127.0.0.1"), customZones, out _) == NetworkZone.Loopback, "Zone: Loopback");
+Assert(FormatHelper.ClassifyIpZone(IPAddress.Parse("10.8.0.5"), customZones, out var zl) == NetworkZone.Custom && zl == "VPN", "Zone: Custom VPN");
+Assert(FormatHelper.ClassifyIpZone(IPAddress.Parse("192.168.1.1"), customZones, out _) == NetworkZone.LocalNetwork, "Zone: LocalNetwork");
+Assert(FormatHelper.ClassifyIpZone(IPAddress.Parse("8.8.8.8"), customZones, out _) == NetworkZone.Internet, "Zone: Internet");
+
+// 4. TokenBucket Bandwidth Limiter & Virtual-Clock Pacer Accuracy
+var bucket = new TokenBucket(100_000); // 100 KB/s (8 KB burst)
+int w1 = bucket.TryConsume(5_000);
+Assert(w1 == 0, "TokenBucket allows initial burst immediately");
+int w2 = bucket.TryConsume(30_000);
+Assert(w2 > 50, $"TokenBucket enforces wait when depleted (wait={w2}ms)");
+
+var pacer = new TokenBucket(30_000); // 30 KB/s -> ~50ms per 1500B packet
+var r1 = pacer.ReservePacket(1500);
+var r2 = pacer.ReservePacket(1500);
+var r3 = pacer.ReservePacket(1500);
+var r4 = pacer.ReservePacket(1500);
+Assert(!r1.ShouldDrop && r4.WaitMs > r3.WaitMs, $"Virtual-clock pacer monotonically spaces burst packets (r3={r3.WaitMs}ms, r4={r4.WaitMs}ms)");
+bool droppedEventually = false;
+for (int i = 0; i < 20; i++) { if (pacer.ReservePacket(1500, 300).ShouldDrop) { droppedEventually = true; break; } }
+Assert(droppedEventually, "Virtual-clock pacer drops excess burst beyond maxQueueMs to trigger TCP slowdown");
+
+// 5. Rule Schedule Evaluation
+var sched = new RuleSchedule { Enabled = true, Monday = true, StartTime = new TimeSpan(9, 0, 0), EndTime = new TimeSpan(17, 0, 0) };
+Assert(sched.IsActiveAt(new DateTime(2026, 11, 30, 12, 0, 0)), "Schedule active Monday 12:00");
+Assert(!sched.IsActiveAt(new DateTime(2026, 11, 30, 20, 0, 0)), "Schedule inactive Monday 20:00");
+
+// 6. Isolated Temp Data Dir: ConfigStore, RuleEngine, Quota Enforcement, SQLite StatsDatabase
+string tempDir = Path.Combine(Path.GetTempPath(), "NetLimiterProTest_" + Guid.NewGuid().ToString("N"));
+try
+{
+    DataPaths.OverrideDataDirectory(tempDir);
+    var cfg = new ConfigStore();
+    cfg.LoadAll();
+    Assert(cfg.Filters.Count >= 5, $"Built-in filters loaded ({cfg.Filters.Count})");
+
+    using var db = new StatsDatabase(DataPaths.StatsDbFile);
+    var engine = new RuleEngine(cfg, db);
+
+    // Add Limit + Blocker + Priority + Quota rules
+    cfg.AddOrUpdateRule(new TrafficRule
+    {
+        Name = "Limit Chrome DL",
+        RuleType = RuleType.Limit,
+        Direction = TrafficDirection.Inbound,
+        AppPath = @"C:\Apps\chrome.exe",
+        LimitBytesPerSec = 200 * 1024
+    });
+    cfg.AddOrUpdateRule(new TrafficRule
+    {
+        Name = "Block Telemetry",
+        RuleType = RuleType.Blocker,
+        Direction = TrafficDirection.Outbound,
+        AppName = "telemetry",
+        BlockerAction = BlockerAction.Deny
+    });
+    cfg.AddOrUpdateRule(new TrafficRule
+    {
+        Name = "High Priority Game",
+        RuleType = RuleType.Priority,
+        Direction = TrafficDirection.Both,
+        AppName = "game",
+        PriorityLevel = PriorityLevel.Critical
+    });
+    var quotaRule = new TrafficRule
+    {
+        Name = "Small Quota",
+        RuleType = RuleType.Quota,
+        Direction = TrafficDirection.Inbound,
+        AppName = "downloader",
+        QuotaLimitBytes = 5000,
+        QuotaPeriod = QuotaPeriod.Daily,
+        QuotaExceedAction = QuotaExceedAction.Block
+    };
+    cfg.AddOrUpdateRule(quotaRule);
+
+    var ctxChrome = new PacketContext
+    {
+        AppPath = @"C:\Apps\chrome.exe", AppName = "chrome",
+        LocalIp = IPAddress.Parse("192.168.1.5"), LocalPort = 50000,
+        RemoteIp = IPAddress.Parse("142.250.185.78"), RemotePort = 443,
+        Protocol = ProtocolType.TCP, Direction = TrafficDirection.Inbound,
+        Zone = NetworkZone.Internet, ZoneLabel = "Internet", PacketBytes = 1400
+    };
+    var resChrome = engine.Evaluate(ctxChrome);
+    Assert(resChrome.EffectiveLimitBytesPerSec == 200 * 1024, "RuleEngine matches per-app DL Limit");
+
+    var ctxTel = ctxChrome with { AppPath = @"C:\Win\telemetry.exe", AppName = "telemetry", Direction = TrafficDirection.Outbound };
+    var resTel = engine.Evaluate(ctxTel);
+    Assert(resTel.BlockerAction == BlockerAction.Deny, "RuleEngine matches Blocker Deny rule");
+
+    var ctxGame = ctxChrome with { AppPath = @"C:\Games\game.exe", AppName = "game" };
+    Assert(engine.Evaluate(ctxGame).Priority == PriorityLevel.Critical, "RuleEngine matches Priority Critical rule");
+
+    // Quota triggers after exceeding 5000 bytes
+    var ctxDl = ctxChrome with { AppPath = @"C:\Apps\downloader.exe", AppName = "downloader", PacketBytes = 3000 };
+    Assert(!engine.Evaluate(ctxDl).QuotaExceededBlock, "Quota under threshold (3000/5000)");
+    Assert(engine.Evaluate(ctxDl).QuotaExceededBlock, "Quota exceeded triggers Block (6000/5000)");
+
+    // Loopback IgnoreLimits built-in filter check
+    var ctxLoop = ctxChrome with { RemoteIp = IPAddress.Loopback, Zone = NetworkZone.Loopback, ZoneLabel = "Loopback" };
+    Assert(engine.Evaluate(ctxLoop).IgnoreLimits && !engine.Evaluate(ctxLoop).EffectiveLimitBytesPerSec.HasValue, "Built-in Loopback filter ignores limits");
+
+    // SQLite Stats + Connection History persistence
+    db.RecordTrafficDeltas(new[] { (@"C:\Apps\chrome.exe", "Google Chrome", "Internet", 1_500_000L, 250_000L) }, DateTime.UtcNow);
+    var topApps = db.GetTopApps(DateTime.UtcNow.AddDays(-1), DateTime.UtcNow.AddHours(1));
+    Assert(topApps.Count == 1 && topApps[0].DownloadBytes == 1_500_000 && topApps[0].SharePercent <= 100.0, "SQLite traffic_hourly records and normalizes share <= 100%");
+
+    // Website stats + TLS SNI & HTTP Host extraction tests
+    db.RecordWebsiteDeltas(new[]
+    {
+        ("youtube.com", "youtube.com", "142.250.185.78", "Internet", 3_000_000L, 100_000L),
+        ("github.com", "github.com", "140.82.121.4", "Internet", 1_000_000L, 900_000L)
+    }, DateTime.UtcNow);
+    var topWebs = db.GetTopWebsites(DateTime.UtcNow.AddDays(-1), DateTime.UtcNow.AddHours(1));
+    Assert(topWebs.Count == 2 && topWebs[0].DisplayHost == "youtube.com" && Math.Abs(topWebs.Sum(w => w.SharePercent) - 100.0) < 0.01,
+        "SQLite website_hourly records websites and normalizes share to 100%");
+
+    byte[] httpPayload = System.Text.Encoding.ASCII.GetBytes("GET / HTTP/1.1\r\nHost: www.github.com:80\r\n\r\n");
+    Assert(WinDivertNative.TryExtractServerHostname(httpPayload) == "www.github.com", "HTTP Host header domain extractor works");
+
+    // Synthetic minimal TLS 1.2 ClientHello with SNI "youtube.com"
+    byte[] sniName = System.Text.Encoding.ASCII.GetBytes("youtube.com");
+    var tls = new List<byte> { 0x16, 0x03, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x03, 0x03 };
+    tls.AddRange(new byte[32]); // client random
+    tls.Add(0x00); // session id len = 0
+    tls.AddRange(new byte[] { 0x00, 0x02, 0x13, 0x01 }); // cipher suites len = 2
+    tls.AddRange(new byte[] { 0x01, 0x00 }); // compression len = 1
+    int sniExtLen = 2 + 1 + 2 + sniName.Length;
+    int totalExtLen = 4 + sniExtLen;
+    tls.Add((byte)(totalExtLen >> 8)); tls.Add((byte)(totalExtLen & 0xFF));
+    tls.Add(0x00); tls.Add(0x00); // ext type 0 = SNI
+    tls.Add((byte)(sniExtLen >> 8)); tls.Add((byte)(sniExtLen & 0xFF));
+    tls.Add((byte)((sniExtLen - 2) >> 8)); tls.Add((byte)((sniExtLen - 2) & 0xFF));
+    tls.Add(0x00); // host_name
+    tls.Add((byte)(sniName.Length >> 8)); tls.Add((byte)(sniName.Length & 0xFF));
+    tls.AddRange(sniName);
+    Assert(WinDivertNative.TryExtractServerHostname(tls.ToArray()) == "youtube.com", "TLS ClientHello SNI domain extractor extracts 'youtube.com'");
+
+    db.RecordConnectionHistory(new[]
+    {
+        new ConnectionHistoryRecord
+        {
+            StartTimeUtc = DateTime.UtcNow.AddMinutes(-2), EndTimeUtc = DateTime.UtcNow,
+            AppPath = @"C:\Apps\chrome.exe", AppName = "Google Chrome", Protocol = "TCP",
+            LocalIp = "192.168.1.5", LocalPort = 51234, RemoteIp = "8.8.8.8", RemoteHost = "dns.google",
+            RemotePort = 443, Zone = "Internet", DownloadBytes = 4096, UploadBytes = 1024, Action = "Allowed"
+        }
+    });
+    var hist = db.QueryConnectionHistory("dns.google");
+    Assert(hist.Count == 1 && hist[0].RemotePort == 443, "SQLite connection_history search works");
+
+    // 7. IPv4 Packet Header Parser test
+    byte[] rawTcpPkt = new byte[40];
+    rawTcpPkt[0] = 0x45; // IPv4, IHL=20
+    rawTcpPkt[9] = 6;    // TCP
+    rawTcpPkt[12] = 192; rawTcpPkt[13] = 168; rawTcpPkt[14] = 1; rawTcpPkt[15] = 10;
+    rawTcpPkt[16] = 1; rawTcpPkt[17] = 1; rawTcpPkt[18] = 1; rawTcpPkt[19] = 1;
+    rawTcpPkt[20] = 0xC3; rawTcpPkt[21] = 0x50; // SrcPort 50000
+    rawTcpPkt[22] = 0x01; rawTcpPkt[23] = 0xBB; // DstPort 443
+    rawTcpPkt[33] = 0x02; // SYN only
+    var parsed = WinDivertNative.ParsePacketHeaders(rawTcpPkt);
+    Assert(parsed.Valid && parsed.Protocol == ProtocolType.TCP && parsed.SrcPort == 50000 && parsed.DstPort == 443 && parsed.IsTcpSynOnly,
+        "Raw IPv4+TCP packet header parser extracts 5-tuple & SYN flag accurately");
+
+    // 8. Live IPHelper OS connection scan + Remote Admin HTTP API test
+    var liveConns = IpHelperNative.GetAllActiveConnections();
+    Assert(liveConns.Count >= 0, $"IpHelperNative live OS socket scan succeeded ({liveConns.Count} connections found)");
+
+    cfg.Settings.RemoteAdminEnabled = true;
+    cfg.Settings.RemoteAdminPort = 19781;
+    cfg.Settings.RemoteRequireAuth = false;
+    using var monitor = new NetworkMonitorService(cfg, db);
+    monitor.Start();
+    using var remote = new RemoteAdminServer(monitor);
+    Assert(remote.Start(), $"RemoteAdminServer started on {remote.ListenUrl}");
+
+    using var http = new HttpClient();
+    string statusJson = await http.GetStringAsync("http://localhost:19781/api/status");
+    string html = await http.GetStringAsync("http://localhost:19781/");
+    Assert(statusJson.Contains("machineName") && statusJson.Contains("engineMode"), "Remote REST API /api/status returns valid JSON");
+    Assert(html.Contains("NetLimiter Pro"), "Remote Web Dashboard serves HTML UI");
+
+    remote.Stop();
+    monitor.Stop();
+}
+finally
+{
+    try { Directory.Delete(tempDir, true); } catch { }
+}
+
+Console.WriteLine($"\n=== Results: {passed} passed, {failed} failed ===");
+return failed == 0 ? 0 : 1;

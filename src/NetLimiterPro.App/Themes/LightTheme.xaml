@@ -1,0 +1,33 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+  <!-- Classic NetLimiter 5 Light Theme -->
+  <SolidColorBrush x:Key="AppBgBrush" Color="#F3F5F8"/>
+  <SolidColorBrush x:Key="SurfaceBrush" Color="#FFFFFF"/>
+  <SolidColorBrush x:Key="SurfaceAltBrush" Color="#F8FAFC"/>
+  <SolidColorBrush x:Key="HeaderBgBrush" Color="#EEF2F6"/>
+  <SolidColorBrush x:Key="ToolbarBgBrush" Color="#FFFFFF"/>
+  <SolidColorBrush x:Key="BorderBrushColor" Color="#DCE2EA"/>
+  <SolidColorBrush x:Key="GridLineBrush" Color="#E9EEF4"/>
+  <SolidColorBrush x:Key="RowHoverBrush" Color="#EFF6FF"/>
+  <SolidColorBrush x:Key="RowSelectedBrush" Color="#DBEAFE"/>
+  <SolidColorBrush x:Key="TextPrimaryBrush" Color="#0F172A"/>
+  <SolidColorBrush x:Key="TextSecondaryBrush" Color="#475569"/>
+  <SolidColorBrush x:Key="TextMutedBrush" Color="#94A3B8"/>
+  <SolidColorBrush x:Key="InputBgBrush" Color="#FFFFFF"/>
+
+  <SolidColorBrush x:Key="AccentBlueBrush" Color="#2563EB"/>
+  <SolidColorBrush x:Key="AccentBlueSoftBrush" Color="#EFF6FF"/>
+  <SolidColorBrush x:Key="DlBlueBrush" Color="#2563EB"/>
+  <SolidColorBrush x:Key="DlBarBgBrush" Color="#DBEAFE"/>
+  <SolidColorBrush x:Key="UlOrangeBrush" Color="#EA580C"/>
+  <SolidColorBrush x:Key="UlBarBgBrush" Color="#FFEDD5"/>
+  <SolidColorBrush x:Key="SuccessGreenBrush" Color="#16A34A"/>
+  <SolidColorBrush x:Key="SuccessSoftBrush" Color="#DCFCE7"/>
+  <SolidColorBrush x:Key="DangerRedBrush" Color="#DC2626"/>
+  <SolidColorBrush x:Key="DangerSoftBrush" Color="#FEE2E2"/>
+  <SolidColorBrush x:Key="WarnAmberBrush" Color="#D97706"/>
+  <SolidColorBrush x:Key="WarnSoftBrush" Color="#FEF3C7"/>
+  <SolidColorBrush x:Key="PurpleBrush" Color="#7C3AED"/>
+  <SolidColorBrush x:Key="ChartGridBrush" Color="#E2E8F0"/>
+  <SolidColorBrush x:Key="StatusBarBgBrush" Color="#E8EDF4"/>
+</ResourceDictionary>

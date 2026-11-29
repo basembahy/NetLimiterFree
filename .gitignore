@@ -1,0 +1,26 @@
+# .NET Build Artifacts
+bin/
+obj/
+*.user
+*.suo
+*.pdb
+*.cache
+
+# Packaged Releases & Installer Payload (published via GitHub Releases)
+Release/
+src/NetLimiterPro.Installer/Payload/
+
+# Local NuGet feed & downloaded archives
+native/local_feed/
+native/windivert/WinDivert-2.2.2-A.zip
+native/windivert/WinDivert-2.2.2-A/x86/
+native/windivert/WinDivert-2.2.2-A/x64/*.exe
+native/windivert/WinDivert-2.2.2-A/x64/*.lib
+
+# User Runtime Data & Logs
+Data/
+*.db
+*.db-shm
+*.db-wal
+*.log
+.vs/
