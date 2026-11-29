@@ -1,0 +1,57 @@
+<Window x:Class="NetLimiterPro.App.Dialogs.UpdateDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Update Available — NetLimiter Pro"
+        Width="520" Height="420" WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
+        Background="{DynamicResource AppBgBrush}" Foreground="{DynamicResource TextPrimaryBrush}">
+  <Grid Margin="18">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="*"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+
+    <!-- Header -->
+    <DockPanel Margin="0,0,0,12">
+      <Border Background="{DynamicResource SuccessSoftBrush}" CornerRadius="6" Padding="8,4" DockPanel.Dock="Left" Margin="0,0,10,0" VerticalAlignment="Center">
+        <TextBlock Text="NEW UPDATE" FontWeight="ExtraBold" FontSize="11" Foreground="{DynamicResource SuccessGreenBrush}"/>
+      </Border>
+      <StackPanel VerticalAlignment="Center">
+        <TextBlock x:Name="TxtTitle" Text="NetLimiter Pro Update Available!" FontSize="16" FontWeight="Bold"/>
+        <TextBlock x:Name="TxtVersions" Text="Current: v5.6.0  →  Latest: v5.7.0" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}"/>
+      </StackPanel>
+    </DockPanel>
+
+    <!-- Info Box -->
+    <Border Grid.Row="1" Style="{StaticResource CardBorder}" Padding="10" Margin="0,0,0,10">
+      <TextBlock x:Name="TxtModeInfo" FontSize="11.5" TextWrapping="Wrap" Foreground="{DynamicResource TextSecondaryBrush}"
+                 Text="Do you want to download and install this new version now? Your rules, filters, quotas, and traffic statistics will be preserved."/>
+    </Border>
+
+    <!-- Release Notes -->
+    <Border Grid.Row="2" Style="{StaticResource CardBorder}" Padding="0" Margin="0,0,0,12">
+      <DockPanel>
+        <TextBlock DockPanel.Dock="Top" Text="What's New (GitHub Release Notes):" FontWeight="SemiBold" FontSize="11.5" Margin="10,7,10,4"/>
+        <TextBox x:Name="TxtNotes" IsReadOnly="True" BorderThickness="0" Background="Transparent"
+                 VerticalScrollBarVisibility="Auto" TextWrapping="Wrap" Padding="10,4,10,8" FontSize="11.5"/>
+      </DockPanel>
+    </Border>
+
+    <!-- Download Progress Panel -->
+    <StackPanel x:Name="PnlProgress" Grid.Row="3" Visibility="Collapsed" Margin="0,0,0,10">
+      <TextBlock x:Name="TxtProgressStatus" Text="Preparing download..." FontSize="11.5" Margin="0,0,0,5"/>
+      <ProgressBar x:Name="BarDownload" Height="14" Minimum="0" Maximum="100" Foreground="{DynamicResource AccentBlueBrush}"/>
+    </StackPanel>
+
+    <!-- Action Buttons -->
+    <DockPanel Grid.Row="4">
+      <Button x:Name="BtnOpenWeb" Content="Open on GitHub" Style="{StaticResource FlatButtonStyle}" DockPanel.Dock="Left" Click="BtnOpenWeb_Click"/>
+      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+        <Button x:Name="BtnLater" Content="Not Now" Style="{StaticResource FlatButtonStyle}" Width="90" Margin="0,0,8,0" Click="BtnLater_Click"/>
+        <Button x:Name="BtnInstall" Content="⬇ Download &amp; Install Update" Style="{StaticResource SuccessButtonStyle}" Padding="14,6" Click="BtnInstall_Click"/>
+      </StackPanel>
+    </DockPanel>
+  </Grid>
+</Window>

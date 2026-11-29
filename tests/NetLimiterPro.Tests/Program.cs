@@ -6,6 +6,7 @@ using NetLimiterPro.Core.Models;
 using NetLimiterPro.Core.Native;
 using NetLimiterPro.Core.Remote;
 using NetLimiterPro.Core.Storage;
+using NetLimiterPro.Core.Updates;
 using NetLimiterPro.Core.Utilities;
 
 int passed = 0;
@@ -228,6 +229,20 @@ try
     string html = await http.GetStringAsync("http://localhost:19781/");
     Assert(statusJson.Contains("machineName") && statusJson.Contains("engineMode"), "Remote REST API /api/status returns valid JSON");
     Assert(html.Contains("NetLimiter Pro"), "Remote Web Dashboard serves HTML UI");
+
+    // 9. GitHub Auto-Updater version comparison & release JSON parsing
+    Assert(GitHubUpdateService.IsNewerVersion("v5.7.0", "5.6.0"), "Updater detects v5.7.0 > 5.6.0");
+    Assert(!GitHubUpdateService.IsNewerVersion("v5.6.0", "5.6.0"), "Updater detects v5.6.0 == 5.6.0 (not newer)");
+    Assert(!GitHubUpdateService.IsNewerVersion("v5.5.0", "5.6.0"), "Updater detects v5.5.0 < 5.6.0 (not newer)");
+    string sampleRelJson = """
+    {"tag_name":"v5.7.0","name":"NetLimiter Free v5.7.0","body":"Bug fixes","html_url":"https://github.com/basembahy/NetLimiterFree/releases/tag/v5.7.0","assets":[
+      {"name":"NetLimiterPro-Setup.exe","size":140000000,"browser_download_url":"https://example.com/setup.exe"},
+      {"name":"NetLimiterPro-Portable-win-x64.zip","size":70000000,"browser_download_url":"https://example.com/portable.zip"}
+    ]}
+    """;
+    var parsedRel = GitHubUpdateService.ParseReleaseJson(sampleRelJson, "5.6.0");
+    Assert(parsedRel.UpdateAvailable && parsedRel.SetupAsset?.Name == "NetLimiterPro-Setup.exe" && parsedRel.PortableZipAsset?.Name == "NetLimiterPro-Portable-win-x64.zip",
+        "GitHub release JSON parser resolves both Setup EXE and Portable ZIP assets");
 
     remote.Stop();
     monitor.Stop();

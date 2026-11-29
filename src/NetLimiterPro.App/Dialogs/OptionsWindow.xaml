@@ -19,6 +19,7 @@
           <CheckBox x:Name="ChkMinToTray" Content="Minimize to System Tray on close" Margin="0,0,0,8"/>
           <CheckBox x:Name="ChkStartWithWindows" Content="Launch NetLimiter Pro automatically when Windows starts" Margin="0,0,0,8"/>
           <CheckBox x:Name="ChkStartMinimized" Content="Start minimized to System Tray" Margin="0,0,0,8"/>
+          <CheckBox x:Name="ChkAutoCheckUpdates" Content="Automatically check GitHub for new updates" Margin="0,0,0,8"/>
           <CheckBox x:Name="ChkResolveDns" Content="Resolve remote IP hostnames (Reverse DNS)" Margin="0,0,0,8"/>
           <CheckBox x:Name="ChkShowOffline" Content="Show offline applications with saved rules in Activity" Margin="0,0,0,14"/>
 

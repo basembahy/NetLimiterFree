@@ -7,6 +7,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using Microsoft.Win32;
+using System.Windows.Threading;
 using NetLimiterPro.App.Dialogs;
 using NetLimiterPro.App.Helpers;
 using NetLimiterPro.App.ViewModels;
@@ -14,6 +15,7 @@ using NetLimiterPro.Core.Engine;
 using NetLimiterPro.Core.Models;
 using NetLimiterPro.Core.Remote;
 using NetLimiterPro.Core.Tools;
+using NetLimiterPro.Core.Updates;
 using NetLimiterPro.Core.Utilities;
 using WinForms = System.Windows.Forms;
 
@@ -23,6 +25,9 @@ public partial class MainWindow : Window
 {
     private readonly NetworkMonitorService _monitor;
     private readonly RemoteAdminServer _remoteServer;
+    private readonly GitHubUpdateService _updater = new();
+    private readonly DispatcherTimer _statsAutoRefreshTimer;
+    private readonly DispatcherTimer _backgroundUpdateTimer;
     private readonly ObservableCollection<ActivityRowItem> _activityRows = new();
     private readonly Dictionary<string, ActivityRowItem> _rowLookup = new();
     private readonly HashSet<string> _expandedAppKeys = new(StringComparer.OrdinalIgnoreCase);
@@ -36,6 +41,12 @@ public partial class MainWindow : Window
     private bool _isUiLocked;
     private bool _isInitializing = true;
     private bool _forceRealExit;
+    private bool _isCheckingUpdates;
+    private string? _notifiedUpdateTag;
+    private UpdateCheckResult? _cachedAvailableUpdate;
+    private string? _activeStatsAppFilter;
+    private string? _activeStatsWebFilter;
+    private string? _activeStatsFilterDisplay;
 
     // Display helper projections for secondary grids
     private sealed class RuleDisplayRow
@@ -156,6 +167,30 @@ public partial class MainWindow : Window
 
         _isInitializing = false;
 
+        // Live 5-second auto-refresh timer for the Stats tab (runs ONLY while Stats tab is open & visible)
+        _statsAutoRefreshTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
+        _statsAutoRefreshTimer.Tick += (_, _) =>
+        {
+            if (MainTabs.SelectedIndex == 5 && IsVisible && WindowState != WindowState.Minimized)
+                RefreshStatsTab();
+            else
+                _statsAutoRefreshTimer.Stop();
+        };
+
+        // Periodic background GitHub update check (every 12 hours + once ~6s after startup)
+        _backgroundUpdateTimer = new DispatcherTimer { Interval = TimeSpan.FromHours(12) };
+        _backgroundUpdateTimer.Tick += async (_, _) => await CheckForUpdatesInteractiveAsync(userInitiated: false);
+        _backgroundUpdateTimer.Start();
+
+        Loaded += async (_, _) =>
+        {
+            if (_monitor.Config.Settings.AutoCheckUpdates)
+            {
+                await Task.Delay(6000);
+                await CheckForUpdatesInteractiveAsync(userInitiated: false);
+            }
+        };
+
         // Render initial snapshot & populate all tabs immediately
         ApplySnapshotToUi(_monitor.LatestSnapshot);
         RefreshAllSecondaryTabs();
@@ -206,6 +241,7 @@ public partial class MainWindow : Window
 
             var menu = new WinForms.ContextMenuStrip();
             menu.Items.Add("Open NetLimiter Pro", null, (_, _) => Dispatcher.Invoke(RestoreFromTray));
+            menu.Items.Add("Check for Updates...", null, (_, _) => Dispatcher.Invoke(() => { RestoreFromTray(); _ = CheckForUpdatesInteractiveAsync(userInitiated: true); }));
             menu.Items.Add(new WinForms.ToolStripSeparator());
             menu.Items.Add("Toggle Blocker", null, (_, _) => Dispatcher.Invoke(() => { TglBlocker.IsChecked = !(TglBlocker.IsChecked == true); MasterToggle_Changed(this, new RoutedEventArgs()); }));
             menu.Items.Add("Toggle Limiter", null, (_, _) => Dispatcher.Invoke(() => { TglLimiter.IsChecked = !(TglLimiter.IsChecked == true); MasterToggle_Changed(this, new RoutedEventArgs()); }));
@@ -229,11 +265,19 @@ public partial class MainWindow : Window
         ShowInTaskbar = true;
         WindowState = WindowState.Normal;
         Activate();
+
+        if (MainTabs.SelectedIndex == 5)
+        {
+            RefreshStatsTab();
+            _statsAutoRefreshTimer.Start();
+        }
     }
 
     private void ExitCompletely()
     {
         _forceRealExit = true;
+        _statsAutoRefreshTimer.Stop();
+        _backgroundUpdateTimer.Stop();
         if (_trayIcon != null)
         {
             _trayIcon.Visible = false;
@@ -1090,37 +1134,53 @@ public partial class MainWindow : Window
         _monitor.FlushStatsAndHistoryToDatabase();
         var (fromUtc, toUtc, byDay, zoneFilter) = GetStatsQueryWindow();
 
-        if (!string.IsNullOrWhiteSpace(websiteHostFilter))
+        // Always update both App and Website tables so live 5s refreshes stay completely fresh
+        var topApps = _monitor.StatsDb.GetTopApps(fromUtc, toUtc, zoneFilter, 100);
+        var topWebsites = _monitor.StatsDb.GetTopWebsites(fromUtc, toUtc, zoneFilter, 100);
+
+        bool prevInit = _isInitializing;
+        _isInitializing = true;
+        try
         {
-            var webSeries = _monitor.StatsDb.GetWebsiteTrafficSeries(fromUtc, toUtc, byDay, websiteHostFilter, zoneFilter);
+            GridStatsApps.ItemsSource = topApps.Select(a => new StatsAppDisplayRow { Raw = a }).ToList();
+            GridStatsWebsites.ItemsSource = topWebsites.Select(w => new StatsWebsiteDisplayRow { Raw = w }).ToList();
+        }
+        finally
+        {
+            _isInitializing = prevInit;
+        }
+
+        long dl = topApps.Sum(a => a.DownloadBytes);
+        long ul = topApps.Sum(a => a.UploadBytes);
+        TxtStatsSummary.Text = $"DL: {FormatHelper.FormatBytes(dl)}  |  UL: {FormatHelper.FormatBytes(ul)}  |  Total: {FormatHelper.FormatBytes(dl + ul)}";
+        if (TxtStatsAutoRefresh != null)
+            TxtStatsAutoRefresh.Text = $"● Live (auto-refresh 5s) · Updated {DateTime.Now:HH:mm:ss}";
+
+        string? effWeb = websiteHostFilter ?? _activeStatsWebFilter;
+        string? effApp = appPathFilter ?? _activeStatsAppFilter;
+        string? effLabel = filterDisplayName ?? _activeStatsFilterDisplay;
+
+        if (!string.IsNullOrWhiteSpace(effWeb))
+        {
+            var webSeries = _monitor.StatsDb.GetWebsiteTrafficSeries(fromUtc, toUtc, byDay, effWeb, zoneFilter);
             StatsBarChart.SetBuckets(webSeries);
-            TxtStatsChartTitle.Text = $"Website Traffic: {filterDisplayName ?? websiteHostFilter}";
+            TxtStatsChartTitle.Text = $"Website Traffic: {effLabel ?? effWeb}";
             BtnClearStatsChartFilter.Visibility = Visibility.Visible;
             return;
         }
 
-        var series = _monitor.StatsDb.GetTrafficSeries(fromUtc, toUtc, byDay, appPathFilter, zoneFilter);
+        var series = _monitor.StatsDb.GetTrafficSeries(fromUtc, toUtc, byDay, effApp, zoneFilter);
         StatsBarChart.SetBuckets(series);
 
-        if (!string.IsNullOrWhiteSpace(appPathFilter))
+        if (!string.IsNullOrWhiteSpace(effApp))
         {
-            TxtStatsChartTitle.Text = $"Application Traffic: {filterDisplayName ?? appPathFilter}";
+            TxtStatsChartTitle.Text = $"Application Traffic: {effLabel ?? effApp}";
             BtnClearStatsChartFilter.Visibility = Visibility.Visible;
             return;
         }
 
         TxtStatsChartTitle.Text = "Traffic Volume Over Time (Hover bars for exact bytes)";
         BtnClearStatsChartFilter.Visibility = Visibility.Collapsed;
-
-        var topApps = _monitor.StatsDb.GetTopApps(fromUtc, toUtc, zoneFilter, 100);
-        GridStatsApps.ItemsSource = topApps.Select(a => new StatsAppDisplayRow { Raw = a }).ToList();
-
-        var topWebsites = _monitor.StatsDb.GetTopWebsites(fromUtc, toUtc, zoneFilter, 100);
-        GridStatsWebsites.ItemsSource = topWebsites.Select(w => new StatsWebsiteDisplayRow { Raw = w }).ToList();
-
-        long dl = topApps.Sum(a => a.DownloadBytes);
-        long ul = topApps.Sum(a => a.UploadBytes);
-        TxtStatsSummary.Text = $"DL: {FormatHelper.FormatBytes(dl)}  |  UL: {FormatHelper.FormatBytes(ul)}  |  Total: {FormatHelper.FormatBytes(dl + ul)}";
     }
 
     private void RefreshHistoryTab()
@@ -1159,6 +1219,12 @@ public partial class MainWindow : Window
     private void MainTabs_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_isInitializing || e.Source != MainTabs) return;
+
+        if (MainTabs.SelectedIndex == 5)
+            _statsAutoRefreshTimer.Start();
+        else
+            _statsAutoRefreshTimer.Stop();
+
         switch (MainTabs.SelectedIndex)
         {
             case 1: RefreshBlockerTab(); break;
@@ -1420,6 +1486,9 @@ public partial class MainWindow : Window
 
     private void BtnClearStatsChartFilter_Click(object sender, RoutedEventArgs e)
     {
+        _activeStatsAppFilter = null;
+        _activeStatsWebFilter = null;
+        _activeStatsFilterDisplay = null;
         GridStatsApps.SelectedItem = null;
         GridStatsWebsites.SelectedItem = null;
         RefreshStatsTab();
@@ -1427,14 +1496,26 @@ public partial class MainWindow : Window
 
     private void GridStatsApps_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
+        if (_isInitializing) return;
         if (GridStatsApps.SelectedItem is StatsAppDisplayRow row)
+        {
+            _activeStatsWebFilter = null;
+            _activeStatsAppFilter = row.AppPath;
+            _activeStatsFilterDisplay = row.AppName;
             RefreshStatsTab(appPathFilter: row.AppPath, filterDisplayName: row.AppName);
+        }
     }
 
     private void GridStatsWebsites_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
+        if (_isInitializing) return;
         if (GridStatsWebsites.SelectedItem is StatsWebsiteDisplayRow row)
+        {
+            _activeStatsAppFilter = null;
+            _activeStatsWebFilter = row.HostKey;
+            _activeStatsFilterDisplay = row.DisplayHost;
             RefreshStatsTab(websiteHostFilter: row.HostKey, filterDisplayName: row.DisplayHost);
+        }
     }
 
     private void CtxStatsOpenFolder_Click(object sender, RoutedEventArgs e)
@@ -1798,13 +1879,81 @@ public partial class MainWindow : Window
         RefreshToolsRemoteAndDiagnostics();
     }
 
+    private async void MenuCheckUpdates_Click(object sender, RoutedEventArgs e)
+    {
+        await CheckForUpdatesInteractiveAsync(userInitiated: true);
+    }
+
+    private async Task CheckForUpdatesInteractiveAsync(bool userInitiated)
+    {
+        if (_isCheckingUpdates) return;
+        _isCheckingUpdates = true;
+
+        try
+        {
+            if (userInitiated && _cachedAvailableUpdate?.UpdateAvailable == true)
+            {
+                // Still re-check fresh from GitHub in case an even newer release arrived
+            }
+
+            if (userInitiated)
+                MenuCheckUpdates.Header = "⏳ Checking Updates...";
+
+            var result = await _updater.CheckForUpdatesAsync();
+
+            if (!result.Success)
+            {
+                MenuCheckUpdates.Header = "⬆ Check for _Updates";
+                if (userInitiated)
+                    MessageBox.Show($"Could not check GitHub for updates:\n{result.ErrorMessage}", "Check for Updates", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            if (result.UpdateAvailable)
+            {
+                _cachedAvailableUpdate = result;
+                MenuCheckUpdates.Header = $"⬆ Update Available (v{result.LatestVersion})";
+                MenuCheckUpdates.Foreground = TryFindResource("SuccessGreenBrush") as Brush ?? Brushes.ForestGreen;
+                MenuCheckUpdates.FontWeight = FontWeights.Bold;
+
+                bool shouldPrompt = userInitiated || _notifiedUpdateTag != result.TagName;
+                if (shouldPrompt)
+                {
+                    _notifiedUpdateTag = result.TagName;
+                    ShowTrayBalloon("NetLimiter Pro Update Available", $"Version v{result.LatestVersion} is available on GitHub (installed: v{result.CurrentVersion}).");
+
+                    if (userInitiated || (IsVisible && WindowState != WindowState.Minimized))
+                    {
+                        var dlg = new UpdateDialog(_updater, result, ExitCompletely) { Owner = this };
+                        dlg.ShowDialog();
+                    }
+                }
+            }
+            else
+            {
+                MenuCheckUpdates.Header = "⬆ Check for _Updates";
+                if (userInitiated)
+                {
+                    MessageBox.Show(
+                        $"You are running the latest version of NetLimiter Pro (v{result.CurrentVersion}).",
+                        "Up to Date", MessageBoxButton.OK, MessageBoxImage.Information);
+                }
+            }
+        }
+        finally
+        {
+            _isCheckingUpdates = false;
+        }
+    }
+
     private void MenuAbout_Click(object sender, RoutedEventArgs e)
     {
         MessageBox.Show(
-            "NetLimiter Pro 5.4 (Open Windows Desktop Edition)\n\n" +
-            "Complete Network Monitor, Per-App Bandwidth Shaper, Priority QoS, Interactive Firewall Blocker, Data Quotas, Rule Scheduler, Long-Term SQLite Stats, Connection History, WHOIS/Traceroute/Ping Tools, and Remote Web Administration & REST API.\n\n" +
+            $"NetLimiter Pro v{GitHubUpdateService.CurrentVersionString} (Open Windows Desktop Edition)\n\n" +
+            "Complete Network Monitor, Per-App Bandwidth Shaper, Priority QoS, Interactive Firewall Blocker, Data Quotas, Rule Scheduler, Long-Term SQLite Stats (By App & Website), Connection History, WHOIS/Traceroute/Ping Tools, Remote Web Admin API, and GitHub Auto-Updater.\n\n" +
             $"Engine: {_monitor.Mode}\n" +
-            $"Data Folder: {DataPaths.DataDirectory}",
+            $"Data Folder: {DataPaths.DataDirectory}\n" +
+            $"GitHub: https://github.com/basembahy/NetLimiterFree",
             "About NetLimiter Pro", MessageBoxButton.OK, MessageBoxImage.Information);
     }
 

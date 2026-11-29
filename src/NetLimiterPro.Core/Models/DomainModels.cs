@@ -170,6 +170,7 @@ public class AppSettings
     public bool MinimizeToTrayOnClose { get; set; } = true;
     public bool StartWithWindows { get; set; } = true;
     public bool StartMinimized { get; set; } = false;
+    public bool AutoCheckUpdates { get; set; } = true;
     public int RefreshIntervalMs { get; set; } = 1000;
 
     // Stats & Retention

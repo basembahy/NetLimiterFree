@@ -82,7 +82,19 @@ jobs:
         shell: pwsh
         run: |
           $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ inputs.tag }}" }
-          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "v5.5.0" }
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "v5.6.0" }
+
+          $notes = @"
+          ### Direct Downloads (Windows 10 / 11 x64 — Self-Contained, No Prerequisites)
+
+          * **Windows Installer (Recommended):** ``NetLimiterPro-Setup.exe`` — Standard Setup Wizard with Desktop & Start Menu shortcuts, automatic background startup on boot, and Windows Installed Apps uninstaller.
+          * **Portable Edition:** ``NetLimiterPro-Portable-win-x64.zip`` — Extract anywhere and run ``NetLimiterPro.exe`` (automatically minimizes to tray & starts on Windows boot).
+
+          ### What's New in $tag
+          * **Live Auto-Refreshing Stats:** Stats tab refreshes immediately whenever opened and auto-refreshes every 5 seconds while open (preserving active app/website chart filters).
+          * **Built-in GitHub Auto-Updater:** Automatically checks GitHub Releases for new versions, notifies you, and adds **⬆ Check for Updates** directly in the top header menu next to File / Tools / View — downloads and upgrades both Installed and Portable editions cleanly while preserving your rules and traffic database.
+          * **All Pro Features Included:** Kernel Bandwidth Limiter (virtual-clock Token Bucket pacer), Interactive Firewall Blocker (Ask Popups), Priority QoS, Data Quotas, Rule Scheduler, Filters & Custom Zones, By-App & By-Website (TLS SNI / HTTP Host) SQLite Stats, WHOIS/Traceroute/Ping, Remote Web Admin API, and Automatic Background Startup.
+          "@
 
           $exists = gh release view $tag 2>$null
           if ($LASTEXITCODE -ne 0) {
@@ -90,10 +102,12 @@ jobs:
               "Release/NetLimiterPro-Setup.exe" `
               "Release/NetLimiterPro-Portable-win-x64.zip" `
               --title "NetLimiter Free $tag (Windows x64)" `
-              --notes-file README.md
+              --notes $notes `
+              --latest
           } else {
             gh release upload $tag `
               "Release/NetLimiterPro-Setup.exe" `
               "Release/NetLimiterPro-Portable-win-x64.zip" `
               --clobber
+            gh release edit $tag --draft=false --latest --title "NetLimiter Free $tag (Windows x64)" --notes $notes
           }

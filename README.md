@@ -40,10 +40,12 @@ No runtime installation required — both downloads are **100% self-contained Wi
 * **Data Volume Quotas**: Set Hourly, Daily, Weekly, or Monthly data caps per app or filter with automatic Block, Fallback Speed Limit, or Notify actions when exceeded.
 * **Rule Scheduler**: Automatically enable/disable limits, blockers, priorities, and quotas by day-of-week and time-of-day windows.
 * **Advanced Filter Editor & Custom Network Zones**: Build multi-condition AND/OR traffic filters (App path/wildcard, Windows Service, IP/CIDR/Range, Port Range, Protocol, Direction, Zone, `Ignore Limits`, `Ignore Traffic`) plus custom subnet zones.
-* **Long-Term SQLite Traffic Statistics**:
+* **Long-Term SQLite Traffic Statistics (Auto-Refreshing Every 5s)**:
+  * Automatically refreshes immediately on opening the **Stats** tab and updates live every **5 seconds** while open.
   * **By Application**: Real app logos, hidden-by-default Executable Path (toggleable anytime via `Show Paths`), interactive time-series bar chart, and visual `0-100%` Share progress bars.
   * **By Website / Domain**: Real domain tracking via TLS SNI (HTTPS), HTTP `Host:` headers, and Reverse DNS with visual `0-100%` Share bars and WHOIS/Traceroute/Block actions.
   * Built-in **Screenshot** button (`Ctrl+Shift+S` / `PrintScreen`) that copies directly to Clipboard and saves PNG even while elevated.
+* **Built-in GitHub Auto-Updater (`⬆ Check for Updates`)**: Automatically checks GitHub Releases in the background, notifies you when a newer version is available, and offers 1-click download & install right from the top header menu (preserving your `Data\` rules & statistics for both Installed and Portable editions).
 * **Audited Connection History**: Searchable SQLite log of past connections with protocol, remote IP/hostname, port, zone, bytes transferred, and firewall status.
 * **Built-in Network Tools & Remote Web Administration**:
   * Real **WHOIS** (RFC 3912 with referral following), **Traceroute**, and **Ping** utilities.

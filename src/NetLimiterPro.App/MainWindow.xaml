@@ -2,7 +2,7 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:controls="clr-namespace:NetLimiterPro.App.Controls"
-        Title="NetLimiter Pro 5.4 — Network Monitor, Bandwidth Limiter &amp; Firewall"
+        Title="NetLimiter Pro 5.6 — Network Monitor, Bandwidth Limiter &amp; Firewall"
         Width="1360" Height="820" MinWidth="1020" MinHeight="620"
         WindowStartupLocation="CenterScreen"
         Background="{DynamicResource AppBgBrush}"
@@ -53,7 +53,9 @@
         <Separator/>
         <MenuItem x:Name="MenuDarkMode" Header="Dark Theme" IsCheckable="True" Click="BtnToggleTheme_Click"/>
       </MenuItem>
+      <MenuItem x:Name="MenuCheckUpdates" Header="⬆ Check for _Updates" Click="MenuCheckUpdates_Click"/>
       <MenuItem Header="_Help">
+        <MenuItem Header="Check for Updates (GitHub)..." Click="MenuCheckUpdates_Click"/>
         <MenuItem Header="Driver &amp; Engine Diagnostics" Click="MenuDiagnostics_Click"/>
         <MenuItem Header="About NetLimiter Pro" Click="MenuAbout_Click"/>
       </MenuItem>
@@ -557,8 +559,12 @@
                     <Button Content="Clear DB" Style="{StaticResource DangerButtonStyle}" Click="BtnClearStats_Click"/>
                   </StackPanel>
                 </DockPanel>
-                <TextBlock x:Name="TxtStatsSummary" Text="DL: 0 B | UL: 0 B | Total: 0 B" FontWeight="Bold" FontSize="12"
-                           Foreground="{DynamicResource AccentBlueBrush}" Margin="0,6,0,0"/>
+                <DockPanel Margin="0,6,0,0">
+                  <TextBlock x:Name="TxtStatsSummary" Text="DL: 0 B | UL: 0 B | Total: 0 B" FontWeight="Bold" FontSize="12"
+                             Foreground="{DynamicResource AccentBlueBrush}" DockPanel.Dock="Left" VerticalAlignment="Center"/>
+                  <TextBlock x:Name="TxtStatsAutoRefresh" Text="● Live (auto-refresh 5s)" FontSize="11"
+                             Foreground="{DynamicResource SuccessGreenBrush}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                </DockPanel>
               </StackPanel>
             </Border>
 

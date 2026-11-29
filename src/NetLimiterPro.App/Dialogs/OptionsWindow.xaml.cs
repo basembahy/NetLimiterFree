@@ -29,6 +29,7 @@ public partial class OptionsWindow : Window
         ChkMinToTray.IsChecked = s.MinimizeToTrayOnClose;
         ChkStartWithWindows.IsChecked = s.StartWithWindows;
         ChkStartMinimized.IsChecked = s.StartMinimized;
+        ChkAutoCheckUpdates.IsChecked = s.AutoCheckUpdates;
         ChkResolveDns.IsChecked = s.ResolveHostnames;
         ChkShowOffline.IsChecked = s.ShowOfflineApps;
         CmbSpeedUnit.SelectedItem = s.SpeedUnit;
@@ -81,6 +82,7 @@ public partial class OptionsWindow : Window
         s.MinimizeToTrayOnClose = ChkMinToTray.IsChecked == true;
         s.StartWithWindows = ChkStartWithWindows.IsChecked == true;
         s.StartMinimized = ChkStartMinimized.IsChecked == true;
+        s.AutoCheckUpdates = ChkAutoCheckUpdates.IsChecked == true;
         s.ResolveHostnames = ChkResolveDns.IsChecked == true;
         s.ShowOfflineApps = ChkShowOffline.IsChecked == true;
         if (CmbSpeedUnit.SelectedItem is SpeedUnit su) s.SpeedUnit = su;
