@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to attach binaries to (e.g. v5.5.0)'
+        description: 'Release tag to attach binaries to (e.g. v5.7.0)'
         required: false
-        default: 'v5.5.0'
+        default: 'v5.7.0'
 
 permissions:
   contents: write
@@ -82,7 +82,7 @@ jobs:
         shell: pwsh
         run: |
           $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ inputs.tag }}" }
-          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "v5.6.0" }
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "v5.7.0" }
 
           $notes = @"
           ### Direct Downloads (Windows 10 / 11 x64 — Self-Contained, No Prerequisites)
@@ -91,9 +91,10 @@ jobs:
           * **Portable Edition:** ``NetLimiterPro-Portable-win-x64.zip`` — Extract anywhere and run ``NetLimiterPro.exe`` (automatically minimizes to tray & starts on Windows boot).
 
           ### What's New in $tag
-          * **Live Auto-Refreshing Stats:** Stats tab refreshes immediately whenever opened and auto-refreshes every 5 seconds while open (preserving active app/website chart filters).
-          * **Built-in GitHub Auto-Updater:** Automatically checks GitHub Releases for new versions, notifies you, and adds **⬆ Check for Updates** directly in the top header menu next to File / Tools / View — downloads and upgrades both Installed and Portable editions cleanly while preserving your rules and traffic database.
-          * **All Pro Features Included:** Kernel Bandwidth Limiter (virtual-clock Token Bucket pacer), Interactive Firewall Blocker (Ask Popups), Priority QoS, Data Quotas, Rule Scheduler, Filters & Custom Zones, By-App & By-Website (TLS SNI / HTTP Host) SQLite Stats, WHOIS/Traceroute/Ping, Remote Web Admin API, and Automatic Background Startup.
+          * **Fixed Browser / YouTube Traffic Attribution (`Microsoft Edge`, Chrome, HTTP/3 QUIC):** Added `WINDIVERT_LAYER_SOCKET` capture (tracks PIDs at `bind()` / `connect()` before Packet #1), immediate live re-attribution so connections never lock onto `System (NT Kernel)`, on-demand fast IP Helper lookup, 128 KB RSC/jumbogram packet buffer, IPv6 extension header walking, and deferred flow-map cleanup so trailing packets stay attributed to the real app.
+          * **Smooth 3-Second Rolling Speed Display:** Replaced raw 1-second instantaneous spikes/dropouts with a 3-second sliding rate window that matches NetLimiter's steady speed readout during bursty video streaming (YouTube) and uploads while keeping exact byte totals in Stats, Today, Session, and Quotas.
+          * **Fixed Stats Tab Live 5-Second Auto-Refresh:** Converted By-Application and By-Website tables to in-place `ObservableCollection` updates (`INotifyPropertyChanged`), fixed the timer permanently stopping after taskbar minimize/restore, and added a visibility/watchdog refresh trigger.
+          * **Built-in GitHub Auto-Updater & All Pro Features:** One-click **⬆ Check for Updates** in the header menu, Kernel Bandwidth Limiter, Interactive Blocker, Priority QoS, Data Quotas, Scheduler, Filters & Custom Zones, By-App & By-Website SQLite Stats, Remote Web Admin API, and Automatic Background Startup.
           "@
 
           $exists = gh release view $tag 2>$null

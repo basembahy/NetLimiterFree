@@ -31,6 +31,11 @@ public partial class MainWindow : Window
     private readonly ObservableCollection<ActivityRowItem> _activityRows = new();
     private readonly Dictionary<string, ActivityRowItem> _rowLookup = new();
     private readonly HashSet<string> _expandedAppKeys = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ObservableCollection<StatsAppDisplayRow> _statsAppRows = new();
+    private readonly ObservableCollection<StatsWebsiteDisplayRow> _statsWebsiteRows = new();
+    private readonly Dictionary<string, StatsAppDisplayRow> _statsAppRowMap = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, StatsWebsiteDisplayRow> _statsWebsiteRowMap = new(StringComparer.OrdinalIgnoreCase);
+    private DateTime _lastStatsRefreshUtc = DateTime.MinValue;
 
     private WinForms.NotifyIcon? _trayIcon;
     private SystemActivitySnapshot _lastSnapshot = new();
@@ -105,10 +110,12 @@ public partial class MainWindow : Window
         public bool IsTrusted => Raw.IsTrusted;
     }
 
-    private sealed class StatsAppDisplayRow
+    private sealed class StatsAppDisplayRow : INotifyPropertyChanged
     {
-        public AppStatsSummary Raw { get; init; } = null!;
-        public ImageSource Icon => IconCache.GetExecutableIcon(Raw.AppPath);
+        public event PropertyChangedEventHandler? PropertyChanged;
+        public string RowKey { get; init; } = "";
+        public AppStatsSummary Raw { get; private set; } = null!;
+        public ImageSource Icon { get; private set; } = null!;
         public string AppName => Raw.AppName;
         public string AppPath => Raw.AppPath;
         public string DlFormatted => FormatHelper.FormatBytes(Raw.DownloadBytes);
@@ -116,12 +123,34 @@ public partial class MainWindow : Window
         public string TotalFormatted => FormatHelper.FormatBytes(Raw.TotalBytes);
         public double SharePercent => Math.Clamp(Raw.SharePercent, 0.0, 100.0);
         public string ShareFormatted => $"{SharePercent.ToString("F1", System.Globalization.CultureInfo.InvariantCulture)}%";
+
+        public void UpdateFrom(AppStatsSummary raw)
+        {
+            bool pathChanged = Raw == null || !string.Equals(Raw.AppPath, raw.AppPath, StringComparison.OrdinalIgnoreCase);
+            Raw = raw;
+            if (pathChanged || Icon == null)
+            {
+                Icon = IconCache.GetExecutableIcon(raw.AppPath);
+                OnChanged(nameof(Icon));
+            }
+            OnChanged(nameof(AppName));
+            OnChanged(nameof(AppPath));
+            OnChanged(nameof(DlFormatted));
+            OnChanged(nameof(UlFormatted));
+            OnChanged(nameof(TotalFormatted));
+            OnChanged(nameof(SharePercent));
+            OnChanged(nameof(ShareFormatted));
+        }
+
+        private void OnChanged(string prop) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(prop));
     }
 
-    private sealed class StatsWebsiteDisplayRow
+    private sealed class StatsWebsiteDisplayRow : INotifyPropertyChanged
     {
-        public WebsiteStatsSummary Raw { get; init; } = null!;
-        public ImageSource Icon => IconCache.GetWebsiteBadgeIcon(Raw.DisplayHost);
+        public event PropertyChangedEventHandler? PropertyChanged;
+        public string RowKey { get; init; } = "";
+        public WebsiteStatsSummary Raw { get; private set; } = null!;
+        public ImageSource Icon { get; private set; } = null!;
         public string HostKey => Raw.HostKey;
         public string DisplayHost => Raw.DisplayHost;
         public string SampleIp => Raw.SampleIp;
@@ -132,6 +161,27 @@ public partial class MainWindow : Window
         public string TotalFormatted => FormatHelper.FormatBytes(Raw.TotalBytes);
         public double SharePercent => Math.Clamp(Raw.SharePercent, 0.0, 100.0);
         public string ShareFormatted => $"{SharePercent.ToString("F1", System.Globalization.CultureInfo.InvariantCulture)}%";
+
+        public void UpdateFrom(WebsiteStatsSummary raw)
+        {
+            bool hostChanged = Raw == null || !string.Equals(Raw.DisplayHost, raw.DisplayHost, StringComparison.OrdinalIgnoreCase);
+            Raw = raw;
+            if (hostChanged || Icon == null)
+            {
+                Icon = IconCache.GetWebsiteBadgeIcon(raw.DisplayHost);
+                OnChanged(nameof(Icon));
+            }
+            OnChanged(nameof(DisplayHost));
+            OnChanged(nameof(SampleIp));
+            OnChanged(nameof(IpHint));
+            OnChanged(nameof(DlFormatted));
+            OnChanged(nameof(UlFormatted));
+            OnChanged(nameof(TotalFormatted));
+            OnChanged(nameof(SharePercent));
+            OnChanged(nameof(ShareFormatted));
+        }
+
+        private void OnChanged(string prop) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(prop));
     }
 
     private sealed class HistoryDisplayRow
@@ -156,6 +206,8 @@ public partial class MainWindow : Window
         _remoteServer = remoteServer;
 
         GridActivity.ItemsSource = _activityRows;
+        GridStatsApps.ItemsSource = _statsAppRows;
+        GridStatsWebsites.ItemsSource = _statsWebsiteRows;
         InitializeUiFromSettings();
         SetupSystemTray();
 
@@ -167,14 +219,22 @@ public partial class MainWindow : Window
 
         _isInitializing = false;
 
-        // Live 5-second auto-refresh timer for the Stats tab (runs ONLY while Stats tab is open & visible)
+        // Live 5-second auto-refresh timer for the Stats tab.
+        // Never stops itself when minimized/hidden; skips inactive ticks and resumes automatically on restore.
         _statsAutoRefreshTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
         _statsAutoRefreshTimer.Tick += (_, _) =>
         {
             if (MainTabs.SelectedIndex == 5 && IsVisible && WindowState != WindowState.Minimized)
                 RefreshStatsTab();
-            else
-                _statsAutoRefreshTimer.Stop();
+        };
+        _statsAutoRefreshTimer.Start();
+
+        StateChanged += (_, _) => EnsureStatsLiveRefreshIfOpen();
+        IsVisibleChanged += (_, _) => EnsureStatsLiveRefreshIfOpen();
+        Activated += (_, _) =>
+        {
+            if (!_isInitializing && MainTabs.SelectedIndex == 5 && (DateTime.UtcNow - _lastStatsRefreshUtc).TotalSeconds >= 2.0)
+                RefreshStatsTab();
         };
 
         // Periodic background GitHub update check (every 12 hours + once ~6s after startup)
@@ -229,7 +289,7 @@ public partial class MainWindow : Window
         {
             _trayIcon = new WinForms.NotifyIcon
             {
-                Text = "NetLimiter Pro 5.4",
+                Text = "NetLimiter Pro 5.7",
                 Visible = true
             };
 
@@ -265,11 +325,16 @@ public partial class MainWindow : Window
         ShowInTaskbar = true;
         WindowState = WindowState.Normal;
         Activate();
+        EnsureStatsLiveRefreshIfOpen();
+    }
 
-        if (MainTabs.SelectedIndex == 5)
+    private void EnsureStatsLiveRefreshIfOpen()
+    {
+        if (!_isInitializing && MainTabs.SelectedIndex == 5 && IsVisible && WindowState != WindowState.Minimized)
         {
+            if (!_statsAutoRefreshTimer.IsEnabled)
+                _statsAutoRefreshTimer.Start();
             RefreshStatsTab();
-            _statsAutoRefreshTimer.Start();
         }
     }
 
@@ -465,6 +530,13 @@ public partial class MainWindow : Window
 
         // Live refresh Quotas tab if selected
         if (MainTabs.SelectedIndex == 4) RefreshQuotasTab();
+
+        // Watchdog: guarantee Stats tab refreshes every 5s while visible (even after taskbar/tray restore)
+        if (MainTabs.SelectedIndex == 5 && IsVisible && WindowState != WindowState.Minimized &&
+            (DateTime.UtcNow - _lastStatsRefreshUtc).TotalSeconds >= 5.0)
+        {
+            RefreshStatsTab();
+        }
     }
 
     private ActivityRowItem GetOrCreateRow(string rowId, ActivityRowKind kind)
@@ -1131,10 +1203,12 @@ public partial class MainWindow : Window
 
     private void RefreshStatsTab(string? appPathFilter = null, string? websiteHostFilter = null, string? filterDisplayName = null)
     {
+        _lastStatsRefreshUtc = DateTime.UtcNow;
         _monitor.FlushStatsAndHistoryToDatabase();
         var (fromUtc, toUtc, byDay, zoneFilter) = GetStatsQueryWindow();
 
-        // Always update both App and Website tables so live 5s refreshes stay completely fresh
+        // Always update both App and Website tables in-place so live 5s refreshes update smoothly
+        // without destroying selection, scroll position, or active bindings
         var topApps = _monitor.StatsDb.GetTopApps(fromUtc, toUtc, zoneFilter, 100);
         var topWebsites = _monitor.StatsDb.GetTopWebsites(fromUtc, toUtc, zoneFilter, 100);
 
@@ -1142,8 +1216,33 @@ public partial class MainWindow : Window
         _isInitializing = true;
         try
         {
-            GridStatsApps.ItemsSource = topApps.Select(a => new StatsAppDisplayRow { Raw = a }).ToList();
-            GridStatsWebsites.ItemsSource = topWebsites.Select(w => new StatsWebsiteDisplayRow { Raw = w }).ToList();
+            var desiredApps = new List<StatsAppDisplayRow>(topApps.Count);
+            foreach (var a in topApps)
+            {
+                string key = string.IsNullOrEmpty(a.AppPath) ? a.AppName : a.AppPath;
+                if (!_statsAppRowMap.TryGetValue(key, out var row))
+                {
+                    row = new StatsAppDisplayRow { RowKey = key };
+                    _statsAppRowMap[key] = row;
+                }
+                row.UpdateFrom(a);
+                desiredApps.Add(row);
+            }
+            SyncStatsCollection(_statsAppRows, desiredApps, r => r.RowKey);
+
+            var desiredWebs = new List<StatsWebsiteDisplayRow>(topWebsites.Count);
+            foreach (var w in topWebsites)
+            {
+                string key = string.IsNullOrEmpty(w.HostKey) ? w.DisplayHost : w.HostKey;
+                if (!_statsWebsiteRowMap.TryGetValue(key, out var row))
+                {
+                    row = new StatsWebsiteDisplayRow { RowKey = key };
+                    _statsWebsiteRowMap[key] = row;
+                }
+                row.UpdateFrom(w);
+                desiredWebs.Add(row);
+            }
+            SyncStatsCollection(_statsWebsiteRows, desiredWebs, r => r.RowKey);
         }
         finally
         {
@@ -1183,6 +1282,34 @@ public partial class MainWindow : Window
         BtnClearStatsChartFilter.Visibility = Visibility.Collapsed;
     }
 
+    private static void SyncStatsCollection<T>(ObservableCollection<T> target, List<T> desired, Func<T, string> keySelector)
+    {
+        var desiredKeys = new HashSet<string>(desired.Select(keySelector), StringComparer.OrdinalIgnoreCase);
+        for (int i = target.Count - 1; i >= 0; i--)
+        {
+            if (!desiredKeys.Contains(keySelector(target[i])))
+                target.RemoveAt(i);
+        }
+        for (int i = 0; i < desired.Count; i++)
+        {
+            string wantKey = keySelector(desired[i]);
+            if (i < target.Count && string.Equals(keySelector(target[i]), wantKey, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            int existingIdx = -1;
+            for (int j = i + 1; j < target.Count; j++)
+            {
+                if (string.Equals(keySelector(target[j]), wantKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    existingIdx = j;
+                    break;
+                }
+            }
+            if (existingIdx >= 0) target.Move(existingIdx, i);
+            else target.Insert(i, desired[i]);
+        }
+    }
+
     private void RefreshHistoryTab()
     {
         _monitor.FlushStatsAndHistoryToDatabase();
@@ -1220,10 +1347,8 @@ public partial class MainWindow : Window
     {
         if (_isInitializing || e.Source != MainTabs) return;
 
-        if (MainTabs.SelectedIndex == 5)
+        if (MainTabs.SelectedIndex == 5 && !_statsAutoRefreshTimer.IsEnabled)
             _statsAutoRefreshTimer.Start();
-        else
-            _statsAutoRefreshTimer.Stop();
 
         switch (MainTabs.SelectedIndex)
         {

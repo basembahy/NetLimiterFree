@@ -2,15 +2,16 @@
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $releaseRoot = Join-Path $root "Release"
 $appOutDir = Join-Path $releaseRoot "NetLimiterPro-Portable"
+$stageDir = Join-Path $root "obj\release-stage\NetLimiterPro-Portable"
 $payloadZip = Join-Path $root "src\NetLimiterPro.Installer\Payload\payload.zip"
 $installerOut = Join-Path $root "src\NetLimiterPro.Installer\bin\Release\publish"
 $localNuget = Join-Path $env:USERPROFILE ".nuget\packages"
 $localFeed = Join-Path $root "native\local_feed"
 
-Write-Host "=== 1. Preparing Release\NetLimiterPro-Portable directory ===" -ForegroundColor Cyan
+Write-Host "=== 1. Preparing clean staging directory ===" -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path $releaseRoot | Out-Null
-if (Test-Path $appOutDir) { Remove-Item $appOutDir -Recurse -Force }
-New-Item -ItemType Directory -Force -Path $appOutDir | Out-Null
+if (Test-Path $stageDir) { Remove-Item $stageDir -Recurse -Force }
+New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 New-Item -ItemType Directory -Force -Path (Split-Path $payloadZip -Parent) | Out-Null
 
 Write-Host "=== 2. Publishing NetLimiterPro.App (Self-Contained Single-File Windows x64) ===" -ForegroundColor Cyan
@@ -23,28 +24,27 @@ dotnet publish (Join-Path $root "src\NetLimiterPro.App\NetLimiterPro.App.csproj"
     -p:EnableCompressionInSingleFile=true `
     -p:DebugType=none -p:DebugSymbols=false `
     --source $localNuget --source $localFeed `
-    -o $appOutDir
+    -o $stageDir
 if ($LASTEXITCODE -ne 0) { throw "Publish NetLimiterPro.App failed!" }
 $scMode = $true
 
 # Ensure WinDivert 2.2.2 signed binaries sit cleanly beside NetLimiterPro.exe
-Copy-Item (Join-Path $root "native\windivert\WinDivert-2.2.2-A\x64\WinDivert.dll") $appOutDir -Force
-Copy-Item (Join-Path $root "native\windivert\WinDivert-2.2.2-A\x64\WinDivert64.sys") $appOutDir -Force
-Copy-Item (Join-Path $root "native\windivert\WinDivert-2.2.2-A\LICENSE") (Join-Path $appOutDir "WinDivert-LICENSE.txt") -Force
+Copy-Item (Join-Path $root "native\windivert\WinDivert-2.2.2-A\x64\WinDivert.dll") $stageDir -Force
+Copy-Item (Join-Path $root "native\windivert\WinDivert-2.2.2-A\x64\WinDivert64.sys") $stageDir -Force
+Copy-Item (Join-Path $root "native\windivert\WinDivert-2.2.2-A\LICENSE") (Join-Path $stageDir "WinDivert-LICENSE.txt") -Force
 
-# Populate clean default Data folder inside NetLimiterPro-App\Data\
-$dataDir = Join-Path $appOutDir "Data"
-New-Item -ItemType Directory -Force -Path (Join-Path $dataDir "logs") | Out-Null
+# Populate clean default Data folder inside staged package
+New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "Data\logs") | Out-Null
 
 # Remove any leftover pdb files
-Get-ChildItem $appOutDir -Filter *.pdb | Remove-Item -Force -ErrorAction SilentlyContinue
+Get-ChildItem $stageDir -Filter *.pdb | Remove-Item -Force -ErrorAction SilentlyContinue
 
 Write-Host "=== 3. Creating Embedded Installer Payload & Portable Release ZIP ===" -ForegroundColor Cyan
 if (Test-Path $payloadZip) { Remove-Item $payloadZip -Force }
 $portableZip = Join-Path $releaseRoot "NetLimiterPro-Portable-win-x64.zip"
 if (Test-Path $portableZip) { Remove-Item $portableZip -Force }
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-[System.IO.Compression.ZipFile]::CreateFromDirectory($appOutDir, $payloadZip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+[System.IO.Compression.ZipFile]::CreateFromDirectory($stageDir, $payloadZip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
 Copy-Item $payloadZip $portableZip -Force
 Write-Host "Payload & Portable ZIP created: $((Get-Item $payloadZip).Length) bytes"
 
@@ -73,9 +73,21 @@ if ($LASTEXITCODE -ne 0) { throw "Publish NetLimiterPro.Installer failed!" }
 
 Copy-Item (Join-Path $installerOut "NetLimiterPro-Setup.exe") (Join-Path $releaseRoot "NetLimiterPro-Setup.exe") -Force
 
-# Preserve existing Data\ into the new portable if user already has traffic history in NetLimiterPro-App\Data
+Write-Host "=== 5. Updating Release\NetLimiterPro-Portable (preserving Data\) ===" -ForegroundColor Cyan
+New-Item -ItemType Directory -Force -Path $appOutDir, (Join-Path $appOutDir "Data\logs") | Out-Null
+try {
+    Get-ChildItem $stageDir -File | ForEach-Object {
+        Copy-Item $_.FullName (Join-Path $appOutDir $_.Name) -Force
+    }
+    Write-Host "Updated $appOutDir successfully." -ForegroundColor Green
+} catch {
+    Write-Warning "Could not overwrite running files in $appOutDir ($($_.Exception.Message)). NetLimiterPro-Setup.exe and NetLimiterPro-Portable-win-x64.zip are fully up to date."
+}
+
+# Preserve existing Data\ from legacy folder if present and target Data is empty
+$dataDir = Join-Path $appOutDir "Data"
 $legacyData = Join-Path $releaseRoot "NetLimiterPro-App\Data"
-if (Test-Path $legacyData) {
+if ((Test-Path $legacyData) -and !(Test-Path (Join-Path $dataDir "stats.db"))) {
     Get-ChildItem $legacyData -File -ErrorAction SilentlyContinue | ForEach-Object {
         try { Copy-Item $_.FullName $dataDir -Force } catch {}
     }
@@ -83,7 +95,7 @@ if (Test-Path $legacyData) {
 
 # Create README.txt in Release folder
 @"
-NetLimiter Pro 5.4 — Windows Desktop Application & Installer
+NetLimiter Pro 5.7 — Windows Desktop Application & Installer
 ============================================================
 
 CONTENTS OF THIS RELEASE FOLDER:

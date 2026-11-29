@@ -199,7 +199,7 @@ try
     var hist = db.QueryConnectionHistory("dns.google");
     Assert(hist.Count == 1 && hist[0].RemotePort == 443, "SQLite connection_history search works");
 
-    // 7. IPv4 Packet Header Parser test
+    // 7. IPv4 + IPv6 Extension Header Packet Parser & WinDivert ABI test
     byte[] rawTcpPkt = new byte[40];
     rawTcpPkt[0] = 0x45; // IPv4, IHL=20
     rawTcpPkt[9] = 6;    // TCP
@@ -211,6 +211,42 @@ try
     var parsed = WinDivertNative.ParsePacketHeaders(rawTcpPkt);
     Assert(parsed.Valid && parsed.Protocol == ProtocolType.TCP && parsed.SrcPort == 50000 && parsed.DstPort == 443 && parsed.IsTcpSynOnly,
         "Raw IPv4+TCP packet header parser extracts 5-tuple & SYN flag accurately");
+
+    // Verify WinDivert WINDIVERT_ADDRESS struct ABI size remains strictly 80 bytes with WINDIVERT_DATA_SOCKET union
+    int wdAddrSize = System.Runtime.InteropServices.Marshal.SizeOf<WinDivertNative.WINDIVERT_ADDRESS>();
+    Assert(wdAddrSize == 80, $"WinDivertNative.WINDIVERT_ADDRESS ABI size is strictly 80 bytes (actual={wdAddrSize})");
+
+    // Verify IPv6 packet with Hop-by-Hop extension header (NextHdr=0, len=8 bytes) -> UDP/443 QUIC
+    byte[] rawIpv6ExtUdp = new byte[40 + 8 + 8];
+    rawIpv6ExtUdp[0] = 0x60; // IPv6
+    rawIpv6ExtUdp[6] = 0;    // Hop-by-Hop extension header
+    rawIpv6ExtUdp[23] = 1;   // Src ::1
+    rawIpv6ExtUdp[39] = 2;   // Dst ::2
+    rawIpv6ExtUdp[40] = 17;  // NextHdr = UDP
+    rawIpv6ExtUdp[41] = 0;   // ExtLen = (0+1)*8 = 8 bytes
+    rawIpv6ExtUdp[48] = 0xD4; rawIpv6ExtUdp[49] = 0x31; // SrcPort 54321
+    rawIpv6ExtUdp[50] = 0x01; rawIpv6ExtUdp[51] = 0xBB; // DstPort 443 (QUIC)
+    var parsedV6 = WinDivertNative.ParsePacketHeaders(rawIpv6ExtUdp);
+    Assert(parsedV6.Valid && parsedV6.IsIpv6 && parsedV6.Protocol == ProtocolType.UDP && parsedV6.SrcPort == 54321 && parsedV6.DstPort == 443,
+        "IPv6 packet with Hop-by-Hop extension header parses UDP/443 QUIC ports accurately");
+
+    // Verify 3-second RollingRateWindow smoothing: steady rate exact, bursty YouTube smooth, idle decays to 0
+    var winSteady = new RollingRateWindow();
+    double rw1 = winSteady.AddSampleAndGetRate(100_000, 1.0);
+    double rw2 = winSteady.AddSampleAndGetRate(100_000, 1.0);
+    double rw3 = winSteady.AddSampleAndGetRate(100_000, 1.0);
+    Assert(Math.Abs(rw1 - 100_000) < 1 && Math.Abs(rw2 - 100_000) < 1 && Math.Abs(rw3 - 100_000) < 1,
+        "RollingRateWindow reports exact steady transfer rate with zero bias");
+
+    var winBurst = new RollingRateWindow();
+    winBurst.AddSampleAndGetRate(0, 1.0);
+    winBurst.AddSampleAndGetRate(0, 1.0);
+    double b1 = winBurst.AddSampleAndGetRate(300_000, 1.0); // 1s burst -> 100 KB/s over 3s
+    double b2 = winBurst.AddSampleAndGetRate(0, 1.0);       // idle tick 1 -> stays 100 KB/s (no 0 B/s dropout!)
+    double b3 = winBurst.AddSampleAndGetRate(0, 1.0);       // idle tick 2 -> stays 100 KB/s
+    double b4 = winBurst.AddSampleAndGetRate(0, 1.0);       // idle tick 3 -> decays cleanly to 0 B/s
+    Assert(Math.Abs(b1 - 100_000) < 1 && Math.Abs(b2 - 100_000) < 1 && Math.Abs(b3 - 100_000) < 1 && b4 == 0,
+        $"RollingRateWindow smooths bursty YouTube chunks cleanly (b1={b1:F0}, b2={b2:F0}, b3={b3:F0}, b4={b4:F0})");
 
     // 8. Live IPHelper OS connection scan + Remote Admin HTTP API test
     var liveConns = IpHelperNative.GetAllActiveConnections();

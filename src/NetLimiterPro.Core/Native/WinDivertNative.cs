@@ -86,6 +86,19 @@ public static class WinDivertNative
         public byte Protocol;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    public unsafe struct WINDIVERT_DATA_SOCKET
+    {
+        public ulong EndpointId;
+        public ulong ParentEndpointId;
+        public uint ProcessId;
+        public fixed uint LocalAddr[4];
+        public fixed uint RemoteAddr[4];
+        public ushort LocalPort;
+        public ushort RemotePort;
+        public byte Protocol;
+    }
+
     [StructLayout(LayoutKind.Explicit, Size = 80)]
     public unsafe struct WINDIVERT_ADDRESS
     {
@@ -94,6 +107,7 @@ public static class WinDivertNative
         [FieldOffset(12)] public uint Reserved2;
         [FieldOffset(16)] public WINDIVERT_DATA_NETWORK Network;
         [FieldOffset(16)] public WINDIVERT_DATA_FLOW Flow;
+        [FieldOffset(16)] public WINDIVERT_DATA_SOCKET Socket;
         [FieldOffset(16)] public fixed byte Reserved3[64];
 
         public readonly Layer Layer => (Layer)(Bitfield & 0xFF);
@@ -170,7 +184,7 @@ public static class WinDivertNative
         WinDivertHelperHtonIPv6Address(hostOrderWords, netWords);
         ReadOnlySpan<byte> bytes = new(netWords, 16);
         var ip = new IPAddress(bytes);
-        if (!isIpv6 && ip.IsIPv4MappedToIPv6)
+        if (ip.IsIPv4MappedToIPv6)
             return ip.MapToIPv4();
         return ip;
     }
@@ -211,7 +225,34 @@ public static class WinDivertNative
             var srcIp = new IPAddress(packet.Slice(8, 16));
             var dstIp = new IPAddress(packet.Slice(24, 16));
 
-            return ParseTransport(packet[40..], 40, true, srcIp, dstIp, nextHdr);
+            // Walk standard IPv6 extension headers (Hop-by-Hop=0, Routing=43, Fragment=44, DestOpts=60)
+            int offset = 40;
+            int guard = 0;
+            while (guard++ < 6 && offset < packet.Length)
+            {
+                if (nextHdr is 0 or 43 or 60)
+                {
+                    if (offset + 2 > packet.Length) break;
+                    byte nh = packet[offset];
+                    int extLen = (packet[offset + 1] + 1) * 8;
+                    if (offset + extLen > packet.Length) break;
+                    nextHdr = nh;
+                    offset += extLen;
+                }
+                else if (nextHdr == 44) // Fragment header (fixed 8 bytes)
+                {
+                    if (offset + 8 > packet.Length) break;
+                    nextHdr = packet[offset];
+                    offset += 8;
+                }
+                else
+                {
+                    break;
+                }
+            }
+
+            if (offset > packet.Length) return default;
+            return ParseTransport(packet[offset..], offset, true, srcIp, dstIp, nextHdr);
         }
 
         return default;

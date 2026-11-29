@@ -10,6 +10,37 @@ using NetLimiterPro.Core.Utilities;
 
 namespace NetLimiterPro.Core.Engine;
 
+/// <summary>
+/// 3-second sliding rate window that matches NetLimiter's smooth rate display:
+/// avoids 1-second burst spikes and 0 B/s dropouts between YouTube/DASH video chunks
+/// while reporting exact true speed on steady transfers and exact byte totals in Stats/Quotas.
+/// </summary>
+public sealed class RollingRateWindow
+{
+    private const int Slots = 3;
+    private readonly long[] _bytes = new long[Slots];
+    private readonly double[] _secs = new double[Slots];
+    private int _idx;
+    private int _count;
+
+    public double AddSampleAndGetRate(long bytes, double elapsedSec)
+    {
+        _bytes[_idx] = Math.Max(0, bytes);
+        _secs[_idx] = Math.Max(0.1, elapsedSec);
+        _idx = (_idx + 1) % Slots;
+        if (_count < Slots) _count++;
+
+        long sumBytes = 0;
+        double sumSec = 0;
+        for (int i = 0; i < _count; i++)
+        {
+            sumBytes += _bytes[i];
+            sumSec += _secs[i];
+        }
+        return sumSec > 0 ? sumBytes / sumSec : 0;
+    }
+}
+
 public sealed class NetworkMonitorService : IDisposable
 {
     private const int HistorySamples = 60;
@@ -59,6 +90,8 @@ public sealed class NetworkMonitorService : IDisposable
         public long TotalUlBytes;
         public double DlRate;
         public double UlRate;
+        public readonly RollingRateWindow DlWindow = new();
+        public readonly RollingRateWindow UlWindow = new();
         public string FirewallState = "Allowed";
     }
 
@@ -75,6 +108,8 @@ public sealed class NetworkMonitorService : IDisposable
         public long SessionUlBytes;
         public double DlRate;
         public double UlRate;
+        public readonly RollingRateWindow DlWindow = new();
+        public readonly RollingRateWindow UlWindow = new();
         public DateTime LastActiveUtc = DateTime.UtcNow;
         public NetworkZone PrimaryZone = NetworkZone.Internet;
         public string PrimaryZoneLabel = "Internet";
@@ -113,6 +148,7 @@ public sealed class NetworkMonitorService : IDisposable
     private long _prevNicRxBytes = -1;
     private long _prevNicTxBytes = -1;
 
+    private IntPtr _socketHandle = WinDivertNative.INVALID_HANDLE_VALUE;
     private IntPtr _flowHandle = WinDivertNative.INVALID_HANDLE_VALUE;
     private IntPtr _netHandle = WinDivertNative.INVALID_HANDLE_VALUE;
     private readonly object _sendLock = new();
@@ -120,7 +156,11 @@ public sealed class NetworkMonitorService : IDisposable
     private readonly object _pacingLock = new();
     private readonly AutoResetEvent _pacingSignal = new(false);
 
+    private long _lastFastPidScanTick;
+    private int _unattributedConnHint;
+
     private CancellationTokenSource? _cts;
+    private Thread? _socketThread;
     private Thread? _flowThread;
     private Thread? _netThread;
     private Thread? _pacingThread;
@@ -189,6 +229,19 @@ public sealed class NetworkMonitorService : IDisposable
     {
         try
         {
+            // Open SOCKET layer first: captures ProcessId at bind()/connect()/accept() BEFORE Packet #1 hits the wire!
+            _socketHandle = WinDivertNative.WinDivertOpen(
+                "true",
+                WinDivertNative.Layer.Socket,
+                0,
+                WinDivertNative.OpenFlags.Sniff | WinDivertNative.OpenFlags.RecvOnly);
+
+            if (_socketHandle != WinDivertNative.INVALID_HANDLE_VALUE)
+            {
+                WinDivertNative.WinDivertSetParam(_socketHandle, WinDivertNative.Param.QueueLength, 8192);
+                WinDivertNative.WinDivertSetParam(_socketHandle, WinDivertNative.Param.QueueSize, 8 * 1024 * 1024);
+            }
+
             _flowHandle = WinDivertNative.WinDivertOpen(
                 "true",
                 WinDivertNative.Layer.Flow,
@@ -224,6 +277,12 @@ public sealed class NetworkMonitorService : IDisposable
             Mode = EngineMode.WinDivertKernel;
             EngineStatusMessage = "WinDivert 2.2 Kernel Engine Active — Full Bandwidth Limiting, Priority QoS, Quotas & Interactive Firewall";
 
+            if (_socketHandle != WinDivertNative.INVALID_HANDLE_VALUE)
+            {
+                _socketThread = new Thread(SocketCaptureLoop) { IsBackground = true, Name = "NL-WinDivert-Socket", Priority = ThreadPriority.AboveNormal };
+                _socketThread.Start();
+            }
+
             if (_flowHandle != WinDivertNative.INVALID_HANDLE_VALUE)
             {
                 _flowThread = new Thread(FlowCaptureLoop) { IsBackground = true, Name = "NL-WinDivert-Flow", Priority = ThreadPriority.AboveNormal };
@@ -244,6 +303,40 @@ public sealed class NetworkMonitorService : IDisposable
         }
     }
 
+    private unsafe void SocketCaptureLoop()
+    {
+        var token = _cts!.Token;
+        while (!token.IsCancellationRequested && _socketHandle != WinDivertNative.INVALID_HANDLE_VALUE)
+        {
+            if (!WinDivertNative.WinDivertRecv(_socketHandle, null, 0, out _, out var addr))
+            {
+                if (token.IsCancellationRequested) break;
+                Thread.Sleep(5);
+                continue;
+            }
+
+            try
+            {
+                if (addr.Event is not (WinDivertNative.Event.SocketBind or WinDivertNative.Event.SocketConnect
+                    or WinDivertNative.Event.SocketAccept or WinDivertNative.Event.SocketListen))
+                    continue;
+
+                int pid = (int)addr.Socket.ProcessId;
+                if (pid <= 0) continue;
+
+                var proto = MapProtocolByte(addr.Socket.Protocol);
+                var localIp = WinDivertNative.DecodeFlowAddress(addr.Socket.LocalAddr, addr.IPv6);
+                var remoteIp = WinDivertNative.DecodeFlowAddress(addr.Socket.RemoteAddr, addr.IPv6);
+                int localPort = addr.Socket.LocalPort;
+                int remotePort = addr.Socket.RemotePort;
+
+                bool hasRemote = remotePort > 0 && !remoteIp.Equals(IPAddress.Any) && !remoteIp.Equals(IPAddress.IPv6Any);
+                RegisterFlowPid(proto, localIp.ToString(), localPort, remoteIp.ToString(), remotePort, pid, hasRemote);
+            }
+            catch { }
+        }
+    }
+
     private unsafe void FlowCaptureLoop()
     {
         var token = _cts!.Token;
@@ -258,45 +351,168 @@ public sealed class NetworkMonitorService : IDisposable
 
             try
             {
-                var proto = addr.Flow.Protocol switch
-                {
-                    6 => ProtocolType.TCP,
-                    17 => ProtocolType.UDP,
-                    1 => ProtocolType.ICMP,
-                    58 => ProtocolType.ICMPv6,
-                    _ => ProtocolType.Other
-                };
+                if (addr.Event != WinDivertNative.Event.FlowEstablished)
+                    continue; // Do NOT eagerly delete from _flowPidMap on FlowDeleted; trailing FIN/UDP packets still need their PID until connection ages out.
 
+                int pid = (int)addr.Flow.ProcessId;
+                if (pid <= 0) continue;
+
+                var proto = MapProtocolByte(addr.Flow.Protocol);
                 var localIp = WinDivertNative.DecodeFlowAddress(addr.Flow.LocalAddr, addr.IPv6);
                 var remoteIp = WinDivertNative.DecodeFlowAddress(addr.Flow.RemoteAddr, addr.IPv6);
                 int localPort = addr.Flow.LocalPort;
                 int remotePort = addr.Flow.RemotePort;
-                int pid = (int)addr.Flow.ProcessId;
 
-                string key5 = MakeFlowKey(proto, localIp.ToString(), localPort, remoteIp.ToString(), remotePort);
-                string keyPort = $"{(int)proto}|{localPort}";
-
-                if (addr.Event == WinDivertNative.Event.FlowEstablished)
-                {
-                    if (pid > 0)
-                    {
-                        _flowPidMap[key5] = pid;
-                        if (localPort > 0) _localPortPidMap[keyPort] = pid;
-                    }
-                }
-                else if (addr.Event == WinDivertNative.Event.FlowDeleted)
-                {
-                    _flowPidMap.TryRemove(key5, out _);
-                }
+                bool hasRemote = remotePort > 0 && !remoteIp.Equals(IPAddress.Any) && !remoteIp.Equals(IPAddress.IPv6Any);
+                RegisterFlowPid(proto, localIp.ToString(), localPort, remoteIp.ToString(), remotePort, pid, hasRemote);
             }
             catch { }
         }
     }
 
+    private static ProtocolType MapProtocolByte(byte p) => p switch
+    {
+        6 => ProtocolType.TCP,
+        17 => ProtocolType.UDP,
+        1 => ProtocolType.ICMP,
+        58 => ProtocolType.ICMPv6,
+        _ => ProtocolType.Other
+    };
+
+    private void RegisterFlowPid(ProtocolType proto, string localIp, int localPort, string remoteIp, int remotePort, int pid, bool hasRemote)
+    {
+        if (pid <= 0) return;
+
+        string? key5 = null;
+        if (hasRemote)
+        {
+            key5 = MakeFlowKey(proto, localIp, localPort, remoteIp, remotePort);
+            _flowPidMap[key5] = pid;
+        }
+        if (localPort > 0)
+            _localPortPidMap[$"{(int)proto}|{localPort}"] = pid;
+
+        // Immediately heal any existing connection that arrived before PID resolution and got stuck under Pid=0 / System!
+        if (key5 != null && _connections.TryGetValue(key5, out var existing) && NeedsReattribution(existing, pid))
+        {
+            ReattributeConnection(existing, pid);
+        }
+
+        if (localPort > 0 && Volatile.Read(ref _unattributedConnHint) > 0)
+        {
+            foreach (var c in _connections.Values)
+            {
+                if (c.Protocol == proto && c.LocalPort == localPort && NeedsReattribution(c, pid))
+                    ReattributeConnection(c, pid);
+            }
+        }
+    }
+
+    private static bool NeedsReattribution(LiveConnectionState conn, int newPid)
+    {
+        if (newPid <= 0 || conn.Pid == newPid) return false;
+        return conn.Pid == 0 || (newPid > 4 && conn.AppKey.Equals("system", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private void ReattributeConnection(LiveConnectionState conn, int newPid)
+    {
+        var meta = _procResolver.Resolve(newPid);
+        string oldAppKey = conn.AppKey;
+        if (string.Equals(oldAppKey, meta.AppKey, StringComparison.OrdinalIgnoreCase))
+        {
+            conn.Pid = newPid;
+            return;
+        }
+
+        var newApp = _apps.GetOrAdd(meta.AppKey, _ => new LiveAppState { AppKey = meta.AppKey, Meta = meta });
+        newApp.Meta = meta;
+        lock (newApp.Pids) newApp.Pids.Add(newPid);
+        newApp.LastActiveUtc = DateTime.UtcNow;
+
+        bool wasUnattributed = conn.Pid == 0;
+        conn.Pid = newPid;
+        conn.AppKey = meta.AppKey;
+        conn.AppName = meta.DisplayName;
+        conn.AppPath = meta.ExePath;
+        if (wasUnattributed)
+            Interlocked.Decrement(ref _unattributedConnHint);
+
+        // Move any un-ticked bytes accumulated on this connection during Packet #1 race from System to the real app
+        if (oldAppKey.Equals("system", StringComparison.OrdinalIgnoreCase) &&
+            _apps.TryGetValue(oldAppKey, out var sysApp))
+        {
+            long connPendingDl = Interlocked.Read(ref conn.PendingDlBytes);
+            long connPendingUl = Interlocked.Read(ref conn.PendingUlBytes);
+            if (connPendingDl > 0)
+            {
+                long moved = SubtractClamped(ref sysApp.PendingDlBytes, connPendingDl);
+                if (moved > 0) Interlocked.Add(ref newApp.PendingDlBytes, moved);
+                long movedDb = SubtractClamped(ref sysApp.UnflushedDbDlBytes, connPendingDl);
+                if (movedDb > 0) Interlocked.Add(ref newApp.UnflushedDbDlBytes, movedDb);
+            }
+            if (connPendingUl > 0)
+            {
+                long moved = SubtractClamped(ref sysApp.PendingUlBytes, connPendingUl);
+                if (moved > 0) Interlocked.Add(ref newApp.PendingUlBytes, moved);
+                long movedDb = SubtractClamped(ref sysApp.UnflushedDbUlBytes, connPendingUl);
+                if (movedDb > 0) Interlocked.Add(ref newApp.UnflushedDbUlBytes, movedDb);
+            }
+        }
+    }
+
+    private static long SubtractClamped(ref long location, long amount)
+    {
+        while (true)
+        {
+            long current = Volatile.Read(ref location);
+            if (current <= 0) return 0;
+            long delta = Math.Min(current, amount);
+            if (Interlocked.CompareExchange(ref location, current - delta, current) == current)
+                return delta;
+        }
+    }
+
+    private int TryFastLookupPid(ProtocolType proto, string flowKey, int localPort)
+    {
+        if (proto is not (ProtocolType.TCP or ProtocolType.UDP) || localPort <= 0)
+            return 0;
+
+        long nowTicks = Stopwatch.GetTimestamp();
+        long minIntervalTicks = Stopwatch.Frequency / 6; // debounce ~165ms so OS tables are never spammed
+        long prev = Volatile.Read(ref _lastFastPidScanTick);
+        if (nowTicks - prev >= minIntervalTicks &&
+            Interlocked.CompareExchange(ref _lastFastPidScanTick, nowTicks, prev) == prev)
+        {
+            try
+            {
+                var rawList = IpHelperNative.GetAllActiveConnections();
+                foreach (var raw in rawList)
+                {
+                    if (raw.Pid <= 0) continue;
+                    if (raw.LocalPort > 0)
+                        _localPortPidMap[$"{(int)raw.Protocol}|{raw.LocalPort}"] = raw.Pid;
+                    if (raw.RemotePort > 0)
+                    {
+                        string k5 = MakeFlowKey(raw.Protocol, raw.LocalIp.ToString(), raw.LocalPort, raw.RemoteIp.ToString(), raw.RemotePort);
+                        _flowPidMap[k5] = raw.Pid;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        if (_flowPidMap.TryGetValue(flowKey, out int pid) && pid > 0)
+            return pid;
+        if (_localPortPidMap.TryGetValue($"{(int)proto}|{localPort}", out pid) && pid > 0)
+            return pid;
+        return 0;
+    }
+
     private unsafe void NetworkPacketLoop()
     {
         var token = _cts!.Token;
-        byte[] buffer = new byte[65536];
+        // 128 KB handles full IPv6 jumbograms and Wi-Fi 6 / NIC RSC coalesced segments (> 65535 bytes)
+        byte[] buffer = new byte[131072];
 
         fixed (byte* pBuf = buffer)
         {
@@ -341,9 +557,13 @@ public sealed class NetworkMonitorService : IDisposable
                             _ipSniCache[remoteIp.ToString()] = extractedHost;
                         }
                     }
-                    if (!_flowPidMap.TryGetValue(flowKey, out int pid))
+                    if (!_flowPidMap.TryGetValue(flowKey, out int pid) || pid <= 0)
                     {
                         _localPortPidMap.TryGetValue($"{(int)parsed.Protocol}|{localPort}", out pid);
+                    }
+                    if (pid <= 0)
+                    {
+                        pid = TryFastLookupPid(parsed.Protocol, flowKey, localPort);
                     }
 
                     if (pid == _selfPid ||
@@ -695,22 +915,32 @@ public sealed class NetworkMonitorService : IDisposable
             }
         }
 
-        var conn = _connections.GetOrAdd(flowKey, _ => new LiveConnectionState
+        bool createdNew = false;
+        var conn = _connections.GetOrAdd(flowKey, _ =>
         {
-            Key = flowKey,
-            Pid = meta.Pid,
-            AppKey = meta.AppKey,
-            AppName = meta.DisplayName,
-            AppPath = meta.ExePath,
-            Protocol = proto,
-            LocalIp = localIp,
-            LocalPort = localPort,
-            RemoteIp = remoteIp,
-            RemotePort = remotePort,
-            TcpState = proto == ProtocolType.TCP ? "ESTABLISHED" : proto.ToString(),
-            Zone = zone,
-            ZoneLabel = zoneLabel
+            createdNew = true;
+            return new LiveConnectionState
+            {
+                Key = flowKey,
+                Pid = meta.Pid,
+                AppKey = meta.AppKey,
+                AppName = meta.DisplayName,
+                AppPath = meta.ExePath,
+                Protocol = proto,
+                LocalIp = localIp,
+                LocalPort = localPort,
+                RemoteIp = remoteIp,
+                RemotePort = remotePort,
+                TcpState = proto == ProtocolType.TCP ? "ESTABLISHED" : proto.ToString(),
+                Zone = zone,
+                ZoneLabel = zoneLabel
+            };
         });
+
+        if (createdNew && meta.Pid == 0)
+            Interlocked.Increment(ref _unattributedConnHint);
+        else if (!createdNew && NeedsReattribution(conn, meta.Pid))
+            ReattributeConnection(conn, meta.Pid);
 
         conn.LastSeenUtc = DateTime.UtcNow;
         conn.FirewallState = fwState;
@@ -742,15 +972,13 @@ public sealed class NetworkMonitorService : IDisposable
                 string remoteIpStr = raw.RemoteIp.ToString();
                 string flowKey = MakeFlowKey(raw.Protocol, localIpStr, raw.LocalPort, remoteIpStr, raw.RemotePort);
 
-                if (raw.Pid > 0)
-                {
-                    _flowPidMap[flowKey] = raw.Pid;
-                    if (raw.LocalPort > 0)
-                        _localPortPidMap[$"{(int)raw.Protocol}|{raw.LocalPort}"] = raw.Pid;
-                }
-
                 bool isUnboundUdp = raw.Protocol == ProtocolType.UDP && raw.RemotePort == 0 &&
                                     (raw.RemoteIp.Equals(IPAddress.Any) || raw.RemoteIp.Equals(IPAddress.IPv6Any));
+
+                if (raw.Pid > 0)
+                {
+                    RegisterFlowPid(raw.Protocol, localIpStr, raw.LocalPort, remoteIpStr, raw.RemotePort, raw.Pid, hasRemote: !isUnboundUdp);
+                }
 
                 var meta = _procResolver.Resolve(raw.Pid);
                 var zone = FormatHelper.ClassifyIpZone(raw.RemoteIp, zones, out string zoneLabel);
@@ -777,6 +1005,9 @@ public sealed class NetworkMonitorService : IDisposable
                     Zone = zone,
                     ZoneLabel = zoneLabel
                 });
+
+                if (NeedsReattribution(conn, raw.Pid))
+                    ReattributeConnection(conn, raw.Pid);
 
                 conn.TcpState = raw.State;
                 conn.LastSeenUtc = now;
@@ -885,6 +1116,7 @@ public sealed class NetworkMonitorService : IDisposable
         }
 
         var connsByApp = new Dictionary<string, List<ConnectionSnapshot>>(StringComparer.OrdinalIgnoreCase);
+        int activeUnattributed = 0;
         foreach (var kv in _connections)
         {
             var c = kv.Value;
@@ -892,33 +1124,40 @@ public sealed class NetworkMonitorService : IDisposable
             long ul = Interlocked.Exchange(ref c.PendingUlBytes, 0);
             c.TotalDlBytes += dl;
             c.TotalUlBytes += ul;
-            c.DlRate = dl / elapsedSec;
-            c.UlRate = ul / elapsedSec;
+            c.DlRate = c.DlWindow.AddSampleAndGetRate(dl, elapsedSec);
+            c.UlRate = c.UlWindow.AddSampleAndGetRate(ul, elapsedSec);
 
             if ((now - c.LastSeenUtc).TotalSeconds > 12)
             {
-                if (_connections.TryRemove(kv.Key, out var removed) && _config.Settings.ConnectionHistoryEnabled)
+                if (_connections.TryRemove(kv.Key, out var removed))
                 {
-                    _pendingHistoryRecords.Enqueue(new ConnectionHistoryRecord
+                    _flowPidMap.TryRemove(kv.Key, out _);
+                    _flowHostMap.TryRemove(kv.Key, out _);
+                    if (_config.Settings.ConnectionHistoryEnabled)
                     {
-                        StartTimeUtc = removed.FirstSeenUtc,
-                        EndTimeUtc = removed.LastSeenUtc,
-                        AppPath = removed.AppPath,
-                        AppName = removed.AppName,
-                        Protocol = removed.Protocol.ToString(),
-                        LocalIp = removed.LocalIp,
-                        LocalPort = removed.LocalPort,
-                        RemoteIp = removed.RemoteIp,
-                        RemoteHost = ResolveBestHostname(removed.Key, removed.RemoteIp),
-                        RemotePort = removed.RemotePort,
-                        Zone = removed.ZoneLabel,
-                        DownloadBytes = removed.TotalDlBytes,
-                        UploadBytes = removed.TotalUlBytes,
-                        Action = removed.FirewallState
-                    });
+                        _pendingHistoryRecords.Enqueue(new ConnectionHistoryRecord
+                        {
+                            StartTimeUtc = removed.FirstSeenUtc,
+                            EndTimeUtc = removed.LastSeenUtc,
+                            AppPath = removed.AppPath,
+                            AppName = removed.AppName,
+                            Protocol = removed.Protocol.ToString(),
+                            LocalIp = removed.LocalIp,
+                            LocalPort = removed.LocalPort,
+                            RemoteIp = removed.RemoteIp,
+                            RemoteHost = ResolveBestHostname(removed.Key, removed.RemoteIp),
+                            RemotePort = removed.RemotePort,
+                            Zone = removed.ZoneLabel,
+                            DownloadBytes = removed.TotalDlBytes,
+                            UploadBytes = removed.TotalUlBytes,
+                            Action = removed.FirewallState
+                        });
+                    }
                 }
                 continue;
             }
+
+            if (c.Pid == 0) activeUnattributed++;
 
             if (!connsByApp.TryGetValue(c.AppKey, out var list))
             {
@@ -964,6 +1203,8 @@ public sealed class NetworkMonitorService : IDisposable
             });
         }
 
+        Volatile.Write(ref _unattributedConnHint, activeUnattributed);
+
         if (_config.Settings.ShowOfflineApps)
         {
             foreach (var r in rules.Where(r => !string.IsNullOrWhiteSpace(r.AppPath)))
@@ -996,8 +1237,8 @@ public sealed class NetworkMonitorService : IDisposable
             long ul = Interlocked.Exchange(ref a.PendingUlBytes, 0);
             a.SessionDlBytes += dl;
             a.SessionUlBytes += ul;
-            a.DlRate = dl / elapsedSec;
-            a.UlRate = ul / elapsedSec;
+            a.DlRate = a.DlWindow.AddSampleAndGetRate(dl, elapsedSec);
+            a.UlRate = a.UlWindow.AddSampleAndGetRate(ul, elapsedSec);
 
             a.DlHistory[a.HistoryIdx] = a.DlRate;
             a.UlHistory[a.HistoryIdx] = a.UlRate;
@@ -1406,6 +1647,12 @@ public sealed class NetworkMonitorService : IDisposable
             try { WinDivertNative.WinDivertShutdown(_flowHandle, WinDivertNative.ShutdownHow.Both); } catch { }
             try { WinDivertNative.WinDivertClose(_flowHandle); } catch { }
             _flowHandle = WinDivertNative.INVALID_HANDLE_VALUE;
+        }
+        if (_socketHandle != WinDivertNative.INVALID_HANDLE_VALUE)
+        {
+            try { WinDivertNative.WinDivertShutdown(_socketHandle, WinDivertNative.ShutdownHow.Both); } catch { }
+            try { WinDivertNative.WinDivertClose(_socketHandle); } catch { }
+            _socketHandle = WinDivertNative.INVALID_HANDLE_VALUE;
         }
     }
 
