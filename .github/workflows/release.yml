@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to attach binaries to (e.g. v5.7.2)'
+        description: 'Release tag to attach binaries to (e.g. v5.7.3)'
         required: false
-        default: 'v5.7.2'
+        default: 'v5.7.3'
 
 permissions:
   contents: write
@@ -80,7 +80,7 @@ jobs:
         shell: pwsh
         run: |
           $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ inputs.tag }}" }
-          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "v5.7.2" }
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "v5.7.3" }
 
           $notes = @"
           ### Direct Download (Windows 10 / 11 x64 — Self-Contained, No Prerequisites)
@@ -88,8 +88,8 @@ jobs:
           * **Windows Installer:** ``NetLimiterPro-Setup.exe`` — Standard Setup Wizard with Desktop & Start Menu shortcuts, automatic background startup on boot, seamless in-place upgrades preserving your data, and Windows Installed Apps uninstaller.
 
           ### What's New in $tag
-          * **Fixed In-App Update / Upgrade Failure (`WinDivert64.sys` in-use error):** Setup Wizard now stops `NetLimiterProService` and unloads the `WinDivert` kernel driver before extracting files, skips rewriting unchanged identical signed driver binaries (SHA-256 verified), retries transient locks, and uses safe atomic rename + reboot cleanup fallback if any file remains locked.
-          * Includes all v5.7.x fixes: Edge/Chrome HTTPS & HTTP/3 QUIC traffic ownership, DPI-aware screenshot capture (`Ctrl+Shift+S` & camera button), smooth rate reporting, and live 5-second auto-refreshing Stats.
+          * Fixed live traffic appearing under System when a Windows socket identifies the owning application. This applies to TCP connections and uniquely owned UDP sockets, including browser QUIC traffic.
+          * Socket and flow events are tracked independently. Late owner information updates active connections, and confirmed Windows kernel sockets still appear under System.
           "@
 
           $exists = gh release view $tag 2>$null

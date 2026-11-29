@@ -167,8 +167,8 @@ public class SetupEngine
             {
                 long sizeKb = Directory.GetFiles(opts.InstallDir, "*", SearchOption.AllDirectories).Sum(f => new FileInfo(f).Length) / 1024;
                 using var key = Registry.LocalMachine.CreateSubKey(UninstallRegKey);
-                key.SetValue("DisplayName", "NetLimiter Pro 5.7.2");
-                key.SetValue("DisplayVersion", "5.7.2");
+                key.SetValue("DisplayName", "NetLimiter Pro 5.7.3");
+                key.SetValue("DisplayVersion", "5.7.3");
                 key.SetValue("Publisher", "NetLimiter Pro");
                 key.SetValue("InstallLocation", opts.InstallDir);
                 key.SetValue("DisplayIcon", mainExe);

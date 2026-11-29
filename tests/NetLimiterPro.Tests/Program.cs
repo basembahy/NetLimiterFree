@@ -265,6 +265,28 @@ try
     var shared = new SocketOwnerTable([udpRow, udpRow with { Pid = 4 }]);
     Assert(shared.Lookup(ProtocolType.UDP, "", clientIp.ToString(), localPort) == 0, "Shared UDP bind requires flow evidence");
 
+    var evidence = new EndpointOwners();
+    string local = clientIp.ToString();
+    string quic = NetworkMonitorService.MakeFlowKey(ProtocolType.UDP, local, localPort, websiteIp.ToString(), 443);
+    evidence.Observe(WinDivertNative.Layer.Flow, https, 10, 4, false);
+    var provisional = evidence.Lookup(ProtocolType.TCP, https, local, localPort);
+    Assert(provisional.Pid == 4 && provisional.AccountingPid == 0, "A new kernel flow preserves rule identity and waits for socket ownership before charging bytes");
+    evidence.ReplaceTable([tcpRow, udpRow]);
+    Assert(evidence.Lookup(ProtocolType.TCP, https, local, localPort).AccountingPid == browserPid, "Exact Windows TCP owner overrides a PID 4 flow");
+    evidence.Observe(WinDivertNative.Layer.Socket, quic, 11, 4, false);
+    Assert(evidence.Lookup(ProtocolType.UDP, quic, local, localPort).AccountingPid == browserPid, "Unique Windows UDP owner overrides a PID 4 socket report");
+    evidence.ReplaceTable([tcpRow with { Pid = 4 }]);
+    Assert(evidence.Lookup(ProtocolType.TCP, https, local, localPort).AccountingPid == 4, "Confirmed kernel socket is counted under System immediately");
+    evidence.ReplaceTable([]);
+    evidence.Observe(WinDivertNative.Layer.Socket, https, 12, browserPid, false);
+    evidence.Observe(WinDivertNative.Layer.Flow, https, 13, 4, false);
+    evidence.Observe(WinDivertNative.Layer.Flow, https, 13, 4, true);
+    Assert(evidence.Lookup(ProtocolType.TCP, https, local, localPort).Pid == browserPid, "PID 4 flow arrival and close preserve the application's socket evidence");
+    evidence.Observe(WinDivertNative.Layer.Socket, https, 12, browserPid, true);
+    Assert(evidence.Lookup(ProtocolType.TCP, https, local, localPort).Pid == 0, "Closing the socket releases its ownership");
+    evidence.Observe(WinDivertNative.Layer.Flow, https, 14, 4, false);
+    Assert(evidence.Lookup(ProtocolType.TCP, https, local, localPort).AccountingPid == 0, "Uncorroborated PID 4 reports cannot charge TCP bytes to System");
+
     var resolver = new ProcessMetadataResolver();
     var unresolved = resolver.Resolve(0);
     var kernel = resolver.Resolve(4);
@@ -290,6 +312,20 @@ try
         var liveOwners = new SocketOwnerTable(IpHelperNative.GetAllActiveConnections());
         Assert(liveOwners.Lookup(ProtocolType.UDP, "", clientIp.ToString(), boundPort) == Environment.ProcessId,
             "A real Windows UDP wildcard socket resolves to its process");
+        using var repair = new NetworkMonitorService(cfg, db);
+        string key = NetworkMonitorService.MakeFlowKey(ProtocolType.UDP, local, boundPort, websiteIp.ToString(), 443);
+        void RecordKernel(int bytes) => repair.RecordTrafficPacket(kernel, key, ProtocolType.UDP, local, boundPort,
+            websiteIp.ToString(), 443, NetworkZone.Internet, "Internet", TrafficDirection.Inbound, bytes, "Allowed");
+        RecordKernel(0);
+        repair.ScanIpHelperConnections();
+        var corrected = repair.BuildSnapshotAndTick(1).Apps.Single(a => a.Connections.Any(c => c.Key == key));
+        Assert(corrected.Connections.Single(c => c.Key == key).Pid == Environment.ProcessId,
+            "An existing System connection moves to its live Windows socket owner on refresh");
+        RecordKernel(2000);
+        var updated = repair.BuildSnapshotAndTick(1);
+        Assert(updated.Apps.Single(a => a.AppKey == corrected.AppKey).SessionDownloadBytes == 2000 &&
+            updated.Apps.Where(a => a.AppKey == kernel.AppKey).All(a => a.SessionDownloadBytes == 0),
+            "A late PID 4 packet cannot move the connection or its bytes back to System");
     }
 
     // 8. Live IPHelper OS connection scan + Remote Admin HTTP API test

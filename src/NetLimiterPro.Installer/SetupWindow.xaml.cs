@@ -24,7 +24,7 @@ public partial class SetupWindow : Window
 
         if (_isUninstall)
         {
-            Title = "Uninstall NetLimiter Pro 5.7.2";
+            Title = "Uninstall NetLimiter Pro 5.7.3";
             PageWelcome.Visibility = Visibility.Collapsed;
             PageUninstall.Visibility = Visibility.Visible;
             Step1Lbl.Text = "1. Confirm";
@@ -161,7 +161,7 @@ public partial class SetupWindow : Window
                 PageProgress.Visibility = Visibility.Collapsed;
                 PageDone.Visibility = Visibility.Visible;
                 TxtDoneDesc.Text =
-                    $"NetLimiter Pro 5.7.2 has been successfully installed!\n\n" +
+                    $"NetLimiter Pro 5.7.3 has been successfully installed!\n\n" +
                     $"Application Folder:\n{opts.InstallDir}\n\n" +
                     $"Data Folder:\n{opts.DataDir}";
                 BtnNext.Content = "Finish";

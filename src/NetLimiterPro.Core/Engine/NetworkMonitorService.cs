@@ -54,8 +54,7 @@ public sealed class NetworkMonitorService : IDisposable
     private readonly ConcurrentDictionary<string, bool> _dnsPending = new();
     private readonly ConcurrentDictionary<string, string> _flowHostMap = new();
     private readonly ConcurrentDictionary<string, string> _ipSniCache = new();
-    private readonly ConcurrentDictionary<string, (ulong Endpoint, int Pid)> _flowPidMap = new();
-    private volatile SocketOwnerTable _socketOwners = new(Array.Empty<RawConnectionEntry>());
+    private readonly EndpointOwners _owners = new();
     private readonly object _ownerScanLock = new();
 
     private sealed class LiveWebsiteState
@@ -336,7 +335,7 @@ public sealed class NetworkMonitorService : IDisposable
 
                 if (localPort == 0 || remotePort == 0 || remoteIp.Equals(IPAddress.Any) || remoteIp.Equals(IPAddress.IPv6Any)) continue;
                 string key = MakeFlowKey(proto, localIp.ToString(), localPort, remoteIp.ToString(), remotePort);
-                TrackEndpoint(key, addr.Socket.EndpointId, pid, addr.Event == WinDivertNative.Event.SocketClose);
+                TrackEndpoint(WinDivertNative.Layer.Socket, key, addr.Socket.EndpointId, pid, addr.Event == WinDivertNative.Event.SocketClose);
             }
             catch { }
         }
@@ -370,7 +369,7 @@ public sealed class NetworkMonitorService : IDisposable
 
                 if (localPort == 0 || remotePort == 0 || remoteIp.Equals(IPAddress.Any) || remoteIp.Equals(IPAddress.IPv6Any)) continue;
                 string key = MakeFlowKey(proto, localIp.ToString(), localPort, remoteIp.ToString(), remotePort);
-                TrackEndpoint(key, addr.Flow.EndpointId, pid, addr.Event == WinDivertNative.Event.FlowDeleted);
+                TrackEndpoint(WinDivertNative.Layer.Flow, key, addr.Flow.EndpointId, pid, addr.Event == WinDivertNative.Event.FlowDeleted);
             }
             catch { }
         }
@@ -385,16 +384,23 @@ public sealed class NetworkMonitorService : IDisposable
         _ => ProtocolType.Other
     };
 
-    private void TrackEndpoint(string key, ulong endpoint, int pid, bool closed)
+    private void TrackEndpoint(WinDivertNative.Layer layer, string key, ulong endpoint, int pid, bool closed)
     {
-        if (closed)
+        _owners.Observe(layer, key, endpoint, pid, closed);
+        if (!closed && _connections.TryGetValue(key, out var conn))
+            ReconcileOwner(conn);
+    }
+
+    private void ReconcileOwner(LiveConnectionState conn)
+    {
+        if (Volatile.Read(ref conn.Pid) > 4) return;
+        lock (conn)
         {
-            _flowPidMap.TryRemove(new KeyValuePair<string, (ulong, int)>(key, (endpoint, pid)));
-            return;
+            if (conn.Pid > 4) return;
+            var owner = _owners.Lookup(conn.Protocol, conn.Key, conn.LocalIp, conn.LocalPort);
+            if (owner.AccountingPid > 0 && conn.Pid != owner.AccountingPid)
+                AssignOwner(conn, _procResolver.Resolve(owner.AccountingPid));
         }
-        _flowPidMap[key] = (endpoint, pid);
-        if (_connections.TryGetValue(key, out var conn) && Volatile.Read(ref conn.Pid) == 0)
-            AssignOwner(conn, _procResolver.Resolve(pid));
     }
 
     private static void CreditApp(LiveAppState app, long dl, long ul)
@@ -418,13 +424,13 @@ public sealed class NetworkMonitorService : IDisposable
     {
         lock (conn)
         {
-            if (meta.Pid == 0 || conn.Pid == meta.Pid) return;
+            if (conn.Pid == meta.Pid) return;
             var app = GetApp(meta);
             conn.Pid = meta.Pid;
             conn.AppKey = meta.AppKey;
             conn.AppName = meta.DisplayName;
             conn.AppPath = meta.ExePath;
-            CreditAwaitingBytes(conn, app);
+            if (meta.Pid != 0) CreditAwaitingBytes(conn, app);
         }
     }
 
@@ -435,16 +441,10 @@ public sealed class NetworkMonitorService : IDisposable
         conn.AwaitingOwnerDl = conn.AwaitingOwnerUl = 0;
     }
 
-    private int LookupPid(ProtocolType proto, string flowKey, string localIp, int localPort)
+    private PacketOwner ResolvePacketOwner(ProtocolType proto, string flowKey, string localIp, int localPort)
     {
-        if (_flowPidMap.TryGetValue(flowKey, out var owner)) return owner.Pid;
-        return _socketOwners.Lookup(proto, flowKey, localIp, localPort);
-    }
-
-    private int ResolvePacketPid(ProtocolType proto, string flowKey, string localIp, int localPort)
-    {
-        int pid = LookupPid(proto, flowKey, localIp, localPort);
-        if (pid > 0 || proto is not (ProtocolType.TCP or ProtocolType.UDP) || localPort == 0) return pid;
+        var owner = _owners.Lookup(proto, flowKey, localIp, localPort);
+        if (owner.AccountingPid > 0 || proto is not (ProtocolType.TCP or ProtocolType.UDP) || localPort == 0) return owner;
         if (Stopwatch.GetTimestamp() - Volatile.Read(ref _lastFastPidScanTick) >= Stopwatch.Frequency / 6 &&
             System.Threading.Monitor.TryEnter(_ownerScanLock))
         {
@@ -452,13 +452,13 @@ public sealed class NetworkMonitorService : IDisposable
             catch { }
             finally { System.Threading.Monitor.Exit(_ownerScanLock); }
         }
-        return LookupPid(proto, flowKey, localIp, localPort);
+        return _owners.Lookup(proto, flowKey, localIp, localPort);
     }
 
     private List<RawConnectionEntry> RefreshSocketOwners()
     {
         var rows = IpHelperNative.GetAllActiveConnections();
-        _socketOwners = new SocketOwnerTable(rows);
+        _owners.ReplaceTable(rows);
         Volatile.Write(ref _lastFastPidScanTick, Stopwatch.GetTimestamp());
         return rows;
     }
@@ -512,7 +512,8 @@ public sealed class NetworkMonitorService : IDisposable
                             _ipSniCache[remoteIp.ToString()] = extractedHost;
                         }
                     }
-                    int pid = ResolvePacketPid(parsed.Protocol, flowKey, localIp.ToString(), localPort);
+                    var owner = ResolvePacketOwner(parsed.Protocol, flowKey, localIp.ToString(), localPort);
+                    int pid = owner.Pid;
 
                     if (pid == _selfPid ||
                         (_config.Settings.RemoteAdminEnabled &&
@@ -523,6 +524,7 @@ public sealed class NetworkMonitorService : IDisposable
                     }
 
                     var meta = _procResolver.Resolve(pid);
+                    var trafficMeta = owner.PendingKernel ? _procResolver.Resolve(0) : meta;
                     var zone = FormatHelper.ClassifyIpZone(remoteIp, _config.GetZonesSnapshot(), out string zoneLabel);
 
                     var ctx = new PacketContext
@@ -554,7 +556,7 @@ public sealed class NetworkMonitorService : IDisposable
                     if (eval.QuotaExceededBlock)
                     {
                         Interlocked.Increment(ref _blockedPackets);
-                        RecordTrafficPacket(meta, flowKey, parsed.Protocol, localIp.ToString(), localPort, remoteIp.ToString(), remotePort, zone, zoneLabel, dir, 0, "Quota Blocked");
+                        RecordTrafficPacket(trafficMeta, flowKey, parsed.Protocol, localIp.ToString(), localPort, remoteIp.ToString(), remotePort, zone, zoneLabel, dir, 0, "Quota Blocked");
                         LogBlockerIfNotThrottled(meta, remoteIp.ToString(), remotePort, localPort, parsed.Protocol, dir, zone, BlockerAction.Deny, eval.QuotaExceededRuleName ?? "Quota Exceeded");
                         continue;
                     }
@@ -562,7 +564,7 @@ public sealed class NetworkMonitorService : IDisposable
                     if (eval.BlockerAction == BlockerAction.Deny)
                     {
                         Interlocked.Increment(ref _blockedPackets);
-                        RecordTrafficPacket(meta, flowKey, parsed.Protocol, localIp.ToString(), localPort, remoteIp.ToString(), remotePort, zone, zoneLabel, dir, 0, "Blocked");
+                        RecordTrafficPacket(trafficMeta, flowKey, parsed.Protocol, localIp.ToString(), localPort, remoteIp.ToString(), remotePort, zone, zoneLabel, dir, 0, "Blocked");
                         LogBlockerIfNotThrottled(meta, remoteIp.ToString(), remotePort, localPort, parsed.Protocol, dir, zone, BlockerAction.Deny, eval.MatchedBlockerRuleName ?? "Blocker");
                         continue;
                     }
@@ -574,7 +576,7 @@ public sealed class NetworkMonitorService : IDisposable
                             if (cachedDecision == BlockerAction.Deny)
                             {
                                 Interlocked.Increment(ref _blockedPackets);
-                                RecordTrafficPacket(meta, flowKey, parsed.Protocol, localIp.ToString(), localPort, remoteIp.ToString(), remotePort, zone, zoneLabel, dir, 0, "Blocked");
+                                RecordTrafficPacket(trafficMeta, flowKey, parsed.Protocol, localIp.ToString(), localPort, remoteIp.ToString(), remotePort, zone, zoneLabel, dir, 0, "Blocked");
                                 continue;
                             }
                         }
@@ -596,14 +598,14 @@ public sealed class NetworkMonitorService : IDisposable
                         {
                             Interlocked.Increment(ref _throttledPackets);
                             // Packet dropped to trigger TCP congestion slowdown — do not count as delivered bytes
-                            RecordTrafficPacket(meta, flowKey, parsed.Protocol, localIp.ToString(), localPort, remoteIp.ToString(), remotePort, zone, zoneLabel, dir, 0, "Throttled");
+                            RecordTrafficPacket(trafficMeta, flowKey, parsed.Protocol, localIp.ToString(), localPort, remoteIp.ToString(), remotePort, zone, zoneLabel, dir, 0, "Throttled");
                             continue;
                         }
 
                         if (waitMs > 0)
                         {
                             Interlocked.Increment(ref _throttledPackets);
-                            RecordTrafficPacket(meta, flowKey, parsed.Protocol, localIp.ToString(), localPort, remoteIp.ToString(), remotePort, zone, zoneLabel, dir, (int)recvLen, "Throttled");
+                            RecordTrafficPacket(trafficMeta, flowKey, parsed.Protocol, localIp.ToString(), localPort, remoteIp.ToString(), remotePort, zone, zoneLabel, dir, (int)recvLen, "Throttled");
 
                             int prioShiftMs = eval.Priority switch
                             {
@@ -627,12 +629,12 @@ public sealed class NetworkMonitorService : IDisposable
                             continue;
                         }
 
-                        RecordTrafficPacket(meta, flowKey, parsed.Protocol, localIp.ToString(), localPort, remoteIp.ToString(), remotePort, zone, zoneLabel, dir, (int)recvLen, "Throttled");
+                        RecordTrafficPacket(trafficMeta, flowKey, parsed.Protocol, localIp.ToString(), localPort, remoteIp.ToString(), remotePort, zone, zoneLabel, dir, (int)recvLen, "Throttled");
                         InjectPacket(pBuf, recvLen, ref addr);
                         continue;
                     }
 
-                    RecordTrafficPacket(meta, flowKey, parsed.Protocol, localIp.ToString(), localPort, remoteIp.ToString(), remotePort, zone, zoneLabel, dir, (int)recvLen, "Allowed");
+                    RecordTrafficPacket(trafficMeta, flowKey, parsed.Protocol, localIp.ToString(), localPort, remoteIp.ToString(), remotePort, zone, zoneLabel, dir, (int)recvLen, "Allowed");
 
                     if (_config.Settings.PriorityEnabled && eval.Priority == PriorityLevel.Low && GetPacingQueueSize() > 2)
                     {
@@ -861,9 +863,15 @@ public sealed class NetworkMonitorService : IDisposable
 
         lock (conn)
         {
-            if (meta.Pid > 0 && conn.Pid != meta.Pid) AssignOwner(conn, meta);
-            var app = conn.Pid != meta.Pid && _apps.TryGetValue(conn.AppKey, out var known)
-                ? known : GetApp(meta);
+            // A socket event or table refresh can arrive between rule evaluation and accounting.
+            if (meta.Pid is 0 or 4)
+            {
+                var current = _owners.Lookup(proto, flowKey, localIp, localPort);
+                if ((current.AccountingPid > 0 || current.PendingKernel) && current.AccountingPid != meta.Pid)
+                    meta = _procResolver.Resolve(current.AccountingPid);
+            }
+            if (conn.Pid != meta.Pid) AssignOwner(conn, meta);
+            var app = GetApp(meta);
             conn.LastSeenUtc = app.LastActiveUtc = DateTime.UtcNow;
             conn.FirewallState = fwState;
             if (zone == NetworkZone.Internet || app.PrimaryZone == NetworkZone.Loopback)
@@ -894,7 +902,7 @@ public sealed class NetworkMonitorService : IDisposable
             QueueReverseDns(remoteIp);
     }
 
-    private void ScanIpHelperConnections()
+    internal void ScanIpHelperConnections()
     {
         try
         {
@@ -936,7 +944,7 @@ public sealed class NetworkMonitorService : IDisposable
                     ZoneLabel = zoneLabel
                 });
 
-                if (conn.Pid == 0) AssignOwner(conn, meta);
+                ReconcileOwner(conn);
 
                 conn.TcpState = raw.State;
                 conn.LastSeenUtc = now;
@@ -1030,11 +1038,10 @@ public sealed class NetworkMonitorService : IDisposable
             long ul = Interlocked.Exchange(ref c.PendingUlBytes, 0);
             kernelDl += dl;
             kernelUl += ul;
-            if (c.Pid == 0)
+            if (c.Pid is 0 or 4)
             {
-                int pid = LookupPid(c.Protocol, c.Key, c.LocalIp, c.LocalPort);
-                if (pid > 0) AssignOwner(c, _procResolver.Resolve(pid));
-                else if ((now - c.FirstSeenUtc).TotalSeconds > 12) FlushUnattributed(c);
+                ReconcileOwner(c);
+                if (c.Pid == 0 && (now - c.FirstSeenUtc).TotalSeconds > 12) FlushUnattributed(c);
             }
             c.TotalDlBytes += dl;
             c.TotalUlBytes += ul;

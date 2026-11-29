@@ -72,7 +72,7 @@ if (Test-Path (Join-Path $root "obj\release-stage")) { Remove-Item (Join-Path $r
 
 # Create README.txt in Release folder
 @"
-NetLimiter Pro 5.7.2 — Windows Desktop Application & Installer
+NetLimiter Pro 5.7.3 — Windows Desktop Application & Installer
 ==============================================================
 
 CONTENTS OF THIS RELEASE FOLDER:
