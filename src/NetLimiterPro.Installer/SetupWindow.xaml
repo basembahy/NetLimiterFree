@@ -1,7 +1,7 @@
 <Window x:Class="NetLimiterPro.Installer.SetupWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="NetLimiter Pro 5.7.3 Setup"
+        Title="NetLimiter Pro 5.7.4 Setup"
         Width="620" Height="470" WindowStartupLocation="CenterScreen" ResizeMode="NoResize"
         Background="#F3F5F8" Foreground="#0F172A">
   <Grid>
@@ -21,7 +21,7 @@
       <DockPanel>
         <StackPanel DockPanel.Dock="Top">
           <Border Background="#38BDF8" CornerRadius="6" Padding="8,4" HorizontalAlignment="Left" Margin="0,0,0,12">
-            <TextBlock Text="NL PRO 5.7.3" Foreground="#0F172A" FontWeight="ExtraBold" FontSize="11"/>
+            <TextBlock Text="NL PRO 5.7.4" Foreground="#0F172A" FontWeight="ExtraBold" FontSize="11"/>
           </Border>
           <TextBlock Text="NetLimiter Pro" Foreground="White" FontSize="19" FontWeight="Bold"/>
           <TextBlock Text="Windows Setup Wizard" Foreground="#94A3B8" FontSize="12" Margin="0,2,0,22"/>
@@ -46,7 +46,7 @@
       <StackPanel x:Name="PageWelcome">
         <TextBlock Text="Welcome to NetLimiter Pro Setup" FontSize="18" FontWeight="Bold" Margin="0,0,0,10"/>
         <TextBlock TextWrapping="Wrap" Foreground="#475569" FontSize="12.5" LineHeight="20" Margin="0,0,0,14"
-                   Text="This wizard will install NetLimiter Pro 5.7.3 on your Windows computer, including the signed WinDivert 2.2 kernel packet driver, local Data directory, and Windows shortcuts."/>
+                   Text="This wizard will install NetLimiter Pro 5.7.4 on your Windows computer, including the signed WinDivert 2.2 kernel packet driver, local Data directory, and Windows shortcuts."/>
         <Border Background="White" BorderBrush="#DCE2EA" BorderThickness="1" CornerRadius="6" Padding="14">
           <StackPanel>
             <TextBlock Text="Included Pro Features:" FontWeight="SemiBold" Margin="0,0,0,8"/>
@@ -79,7 +79,7 @@
         <CheckBox x:Name="ChkDesktop" Content="Create Desktop shortcut (launches elevated for kernel shaper)" IsChecked="True" Margin="0,0,0,7"/>
         <CheckBox x:Name="ChkStartMenu" Content="Create Start Menu shortcuts (App + Uninstaller)" IsChecked="True" Margin="0,0,0,7"/>
         <CheckBox x:Name="ChkStartup" Content="Start automatically with Windows &amp; run in background tray (Recommended)" IsChecked="True" Margin="0,0,0,7"/>
-        <CheckBox x:Name="ChkService" Content="Install background Windows Service (NetLimiterProService)" IsChecked="False" Margin="0,0,0,7"/>
+        <CheckBox x:Name="ChkService" Content="Keep monitoring in the background from Windows startup" IsChecked="True" Margin="0,0,0,7"/>
         <CheckBox x:Name="ChkFirewall" Content="Add Windows Firewall rule for Remote Web Admin (port 9780)" IsChecked="True"/>
       </StackPanel>
 
@@ -103,7 +103,7 @@
       <StackPanel x:Name="PageDone" Visibility="Collapsed">
         <TextBlock x:Name="TxtDoneTitle" Text="Installation Complete!" FontSize="19" FontWeight="Bold" Foreground="#16A34A" Margin="0,0,0,10"/>
         <TextBlock x:Name="TxtDoneDesc" TextWrapping="Wrap" Foreground="#475569" FontSize="12.5" LineHeight="20" Margin="0,0,0,16"/>
-        <CheckBox x:Name="ChkLaunchNow" Content="Launch NetLimiter Pro 5.7.3 now" IsChecked="True" FontWeight="SemiBold" Margin="0,0,0,14"/>
+        <CheckBox x:Name="ChkLaunchNow" Content="Launch NetLimiter Pro 5.7.4 now" IsChecked="True" FontWeight="SemiBold" Margin="0,0,0,14"/>
         <Button x:Name="BtnOpenFolder" Content="Open Installation Folder" HorizontalAlignment="Left" Padding="12,6" Click="BtnOpenFolder_Click"/>
       </StackPanel>
 

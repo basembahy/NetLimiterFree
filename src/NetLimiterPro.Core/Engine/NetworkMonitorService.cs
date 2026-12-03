@@ -3,10 +3,13 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using NetLimiterPro.Core.Models;
 using NetLimiterPro.Core.Native;
 using NetLimiterPro.Core.Storage;
 using NetLimiterPro.Core.Utilities;
+using static NetLimiterPro.Core.Storage.StatsDatabase;
 
 namespace NetLimiterPro.Core.Engine;
 
@@ -57,15 +60,11 @@ public sealed class NetworkMonitorService : IDisposable
     private readonly EndpointOwners _owners = new();
     private readonly object _ownerScanLock = new();
 
-    private sealed class LiveWebsiteState
-    {
-        public string HostKey = "";
-        public string DisplayHost = "";
-        public string SampleIp = "";
-        public string ZoneLabel = "Internet";
-        public long UnflushedDbDlBytes;
-        public long UnflushedDbUlBytes;
-    }
+    private readonly record struct StatsBucketKey(long Minute, string Zone);
+    private readonly object _statsLock = new();
+    private readonly object _flushLock = new();
+    private readonly Dictionary<(LiveAppState App, StatsBucketKey Bucket), StatsDelta> _appStats = new();
+    private readonly Dictionary<(string Host, StatsBucketKey Bucket), StatsDelta> _websiteStats = new();
 
     private sealed class LiveConnectionState
     {
@@ -86,8 +85,7 @@ public sealed class NetworkMonitorService : IDisposable
         public DateTime LastSeenUtc = DateTime.UtcNow;
         public long PendingDlBytes;
         public long PendingUlBytes;
-        public long AwaitingOwnerDl;
-        public long AwaitingOwnerUl;
+        public Dictionary<StatsBucketKey, (long Dl, long Ul)>? AwaitingOwner;
         public long TotalDlBytes;
         public long TotalUlBytes;
         public double DlRate;
@@ -131,7 +129,6 @@ public sealed class NetworkMonitorService : IDisposable
 
     private readonly ConcurrentDictionary<string, LiveConnectionState> _connections = new();
     private readonly ConcurrentDictionary<string, LiveAppState> _apps = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, LiveWebsiteState> _websites = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, BlockerAskRequest> _pendingAsks = new();
     private readonly ConcurrentDictionary<string, BlockerAction> _sessionAskDecisions = new();
     private readonly ConcurrentQueue<BlockerEvent> _recentBlockerEvents = new();
@@ -163,6 +160,7 @@ public sealed class NetworkMonitorService : IDisposable
     private readonly RollingRateWindow _kernelUlWindow = new();
 
     private CancellationTokenSource? _cts;
+    private Mutex? _captureInstance;
     private Thread? _socketThread;
     private Thread? _flowThread;
     private Thread? _netThread;
@@ -191,7 +189,9 @@ public sealed class NetworkMonitorService : IDisposable
         _ruleEngine.QuotaExceeded += q => QuotaExceeded?.Invoke(q);
     }
 
-    public void Start()
+    public bool IsCapturing => Mode == EngineMode.WinDivertKernel && _netThread?.IsAlive == true;
+
+    public void Start(bool captureEnabled = true)
     {
         if (_cts != null) return;
         _cts = new CancellationTokenSource();
@@ -206,9 +206,23 @@ public sealed class NetworkMonitorService : IDisposable
 
         ScanIpHelperConnections();
 
-        if (IsElevated && WinDivertNative.IsDriverAvailable())
+        if (captureEnabled && IsElevated && WinDivertNative.IsDriverAvailable())
         {
-            TryStartWinDivert();
+            var security = new MutexSecurity();
+            foreach (var role in new[] { WellKnownSidType.LocalSystemSid, WellKnownSidType.BuiltinAdministratorsSid })
+                security.AddAccessRule(new MutexAccessRule(new SecurityIdentifier(role, null), MutexRights.FullControl, AccessControlType.Allow));
+            _captureInstance = MutexAcl.Create(false, @"Global\NetLimiterPro_Capture", out bool firstInstance, security);
+            if (firstInstance)
+            {
+                TryStartWinDivert();
+                if (Mode != EngineMode.WinDivertKernel) ReleaseCaptureInstance();
+            }
+            else
+            {
+                ReleaseCaptureInstance();
+                Mode = EngineMode.MonitorFallback;
+                EngineStatusMessage = "Another NetLimiter Pro process is already monitoring traffic.";
+            }
         }
         else if (!IsElevated)
         {
@@ -403,12 +417,23 @@ public sealed class NetworkMonitorService : IDisposable
         }
     }
 
-    private static void CreditApp(LiveAppState app, long dl, long ul)
+    private void CreditApp(LiveAppState app, StatsBucketKey bucket, long dl, long ul)
     {
         Interlocked.Add(ref app.PendingDlBytes, dl);
         Interlocked.Add(ref app.PendingUlBytes, ul);
-        Interlocked.Add(ref app.UnflushedDbDlBytes, dl);
-        Interlocked.Add(ref app.UnflushedDbUlBytes, ul);
+        if (!_config.Settings.StatsEnabled || (dl == 0 && ul == 0)) return;
+
+        var meta = app.Meta;
+        string path = string.IsNullOrEmpty(meta.ExePath) ? meta.DisplayName : meta.ExePath;
+        lock (_statsLock)
+        {
+            var key = (app, bucket);
+            _appStats.TryGetValue(key, out var pending);
+            _appStats[key] = new StatsDelta(bucket.Minute, path, meta.DisplayName, bucket.Zone,
+                pending.Download + dl, pending.Upload + ul);
+            Interlocked.Add(ref app.UnflushedDbDlBytes, dl);
+            Interlocked.Add(ref app.UnflushedDbUlBytes, ul);
+        }
     }
 
     private LiveAppState GetApp(ProcessMetadata meta)
@@ -435,10 +460,12 @@ public sealed class NetworkMonitorService : IDisposable
     }
 
     // Caller holds the connection lock. Windows can report the PID several UI ticks later.
-    private static void CreditAwaitingBytes(LiveConnectionState conn, LiveAppState app)
+    private void CreditAwaitingBytes(LiveConnectionState conn, LiveAppState app)
     {
-        CreditApp(app, conn.AwaitingOwnerDl, conn.AwaitingOwnerUl);
-        conn.AwaitingOwnerDl = conn.AwaitingOwnerUl = 0;
+        if (conn.AwaitingOwner == null) return;
+        foreach (var (bucket, bytes) in conn.AwaitingOwner)
+            CreditApp(app, bucket, bytes.Dl, bytes.Ul);
+        conn.AwaitingOwner = null;
     }
 
     private PacketOwner ResolvePacketOwner(ProtocolType proto, string flowKey, string localIp, int localPort)
@@ -475,7 +502,9 @@ public sealed class NetworkMonitorService : IDisposable
             {
                 if (!WinDivertNative.WinDivertRecv(_netHandle, pBuf, (uint)buffer.Length, out uint recvLen, out var addr))
                 {
-                    if (token.IsCancellationRequested) break;
+                    const int invalidHandle = 6, noData = 232, operationAborted = 995;
+                    if (token.IsCancellationRequested || Marshal.GetLastWin32Error() is invalidHandle or noData or operationAborted)
+                        break;
                     continue;
                 }
 
@@ -811,6 +840,14 @@ public sealed class NetworkMonitorService : IDisposable
         request.DecisionSource.TrySetResult(decision);
     }
 
+    public List<BlockerAskRequest> GetPendingBlockerAsks() => _pendingAsks.Values.ToList();
+
+    public void ResolveBlockerAsk(string requestId, BlockerAskDecision decision)
+    {
+        var request = _pendingAsks.Values.FirstOrDefault(item => item.RequestId == requestId);
+        if (request != null) ResolveBlockerAsk(request, decision);
+    }
+
     private void ApplyAskDecision(BlockerAskRequest req, BlockerAskDecision decision)
     {
         _sessionAskDecisions[req.FlowSignature] = decision.Action;
@@ -839,8 +876,10 @@ public sealed class NetworkMonitorService : IDisposable
 
     internal void RecordTrafficPacket(ProcessMetadata meta, string flowKey, ProtocolType proto,
         string localIp, int localPort, string remoteIp, int remotePort,
-        NetworkZone zone, string zoneLabel, TrafficDirection dir, int bytes, string fwState)
+        NetworkZone zone, string zoneLabel, TrafficDirection dir, int bytes, string fwState, DateTime? capturedUtc = null)
     {
+        var now = DateTime.UtcNow;
+        var bucket = new StatsBucketKey(MinuteEpoch(capturedUtc ?? now), zoneLabel);
         var conn = _connections.GetOrAdd(flowKey, _ =>
         {
             return new LiveConnectionState
@@ -872,7 +911,7 @@ public sealed class NetworkMonitorService : IDisposable
             }
             if (conn.Pid != meta.Pid) AssignOwner(conn, meta);
             var app = GetApp(meta);
-            conn.LastSeenUtc = app.LastActiveUtc = DateTime.UtcNow;
+            conn.LastSeenUtc = app.LastActiveUtc = now;
             conn.FirewallState = fwState;
             if (zone == NetworkZone.Internet || app.PrimaryZone == NetworkZone.Loopback)
             {
@@ -881,19 +920,23 @@ public sealed class NetworkMonitorService : IDisposable
             }
             long dl = dir == TrafficDirection.Inbound ? bytes : 0;
             long ul = dir == TrafficDirection.Outbound ? bytes : 0;
-            if (conn.Pid == 0)
+            if (conn.Pid != 0)
             {
-                conn.AwaitingOwnerDl += dl;
-                conn.AwaitingOwnerUl += ul;
+                CreditApp(app, bucket, dl, ul);
             }
-            else CreditApp(app, dl, ul);
+            else if (bytes > 0)
+            {
+                conn.AwaitingOwner ??= new();
+                conn.AwaitingOwner.TryGetValue(bucket, out var pending);
+                conn.AwaitingOwner[bucket] = (pending.Dl + dl, pending.Ul + ul);
+            }
             Interlocked.Add(ref conn.PendingDlBytes, dl);
             Interlocked.Add(ref conn.PendingUlBytes, ul);
         }
 
-        if (bytes > 0)
+        if (bytes > 0 && _config.Settings.StatsEnabled)
         {
-            RecordWebsiteTraffic(flowKey, remoteIp, zoneLabel,
+            RecordWebsiteTraffic(flowKey, remoteIp, bucket,
                 dir == TrafficDirection.Inbound ? bytes : 0,
                 dir == TrafficDirection.Outbound ? bytes : 0);
         }
@@ -1276,54 +1319,65 @@ public sealed class NetworkMonitorService : IDisposable
 
     public void FlushStatsAndHistoryToDatabase()
     {
-        try
+        lock (_flushLock)
         {
-            if (_config.Settings.StatsEnabled)
+            try
             {
-                var deltas = new List<(string AppPath, string AppName, string Zone, long Dl, long Ul)>();
-                foreach (var a in _apps.Values)
+                FlushTrafficStats();
+                if (_config.Settings.ConnectionHistoryEnabled && !_pendingHistoryRecords.IsEmpty)
                 {
-                    long dl = Interlocked.Exchange(ref a.UnflushedDbDlBytes, 0);
-                    long ul = Interlocked.Exchange(ref a.UnflushedDbUlBytes, 0);
-                    if (dl > 0 || ul > 0)
-                    {
-                        deltas.Add((
-                            string.IsNullOrEmpty(a.Meta.ExePath) ? a.Meta.DisplayName : a.Meta.ExePath,
-                            a.Meta.DisplayName,
-                            a.PrimaryZoneLabel,
-                            dl, ul));
-                    }
+                    var batch = new List<ConnectionHistoryRecord>();
+                    while (batch.Count < 200 && _pendingHistoryRecords.TryDequeue(out var rec))
+                        batch.Add(rec);
+                    if (batch.Count > 0)
+                        _statsDb.RecordConnectionHistory(batch);
                 }
-                if (deltas.Count > 0)
-                {
-                    _statsDb.RecordTrafficDeltas(deltas, DateTime.UtcNow);
-                    _todayTotalsCache = _statsDb.GetTodayTotalsByApp();
-                }
-
-                var webDeltas = new List<(string HostKey, string DisplayHost, string SampleIp, string Zone, long Dl, long Ul)>();
-                foreach (var w in _websites.Values)
-                {
-                    long wdl = Interlocked.Exchange(ref w.UnflushedDbDlBytes, 0);
-                    long wul = Interlocked.Exchange(ref w.UnflushedDbUlBytes, 0);
-                    if (wdl > 0 || wul > 0)
-                        webDeltas.Add((w.HostKey, w.DisplayHost, w.SampleIp, w.ZoneLabel, wdl, wul));
-                }
-                if (webDeltas.Count > 0)
-                    _statsDb.RecordWebsiteDeltas(webDeltas, DateTime.UtcNow);
+                _ruleEngine.FlushQuotasToDatabase();
             }
-
-            if (_config.Settings.ConnectionHistoryEnabled && !_pendingHistoryRecords.IsEmpty)
-            {
-                var batch = new List<ConnectionHistoryRecord>();
-                while (batch.Count < 200 && _pendingHistoryRecords.TryDequeue(out var rec))
-                    batch.Add(rec);
-                if (batch.Count > 0)
-                    _statsDb.RecordConnectionHistory(batch);
-            }
-
-            _ruleEngine.FlushQuotasToDatabase();
+            catch { }
         }
-        catch { }
+    }
+
+    private void FlushTrafficStats()
+    {
+        KeyValuePair<(LiveAppState App, StatsBucketKey Bucket), StatsDelta>[] apps;
+        KeyValuePair<(string Host, StatsBucketKey Bucket), StatsDelta>[] websites;
+        lock (_statsLock)
+        {
+            if (_appStats.Count == 0 && _websiteStats.Count == 0) return;
+            apps = _appStats.ToArray();
+            websites = _websiteStats.ToArray();
+        }
+
+        _statsDb.RecordStatsBatch(apps.Select(a => a.Value), websites.Select(w => w.Value));
+
+        // Keep traffic received during the write, and leave the whole batch pending if the transaction fails.
+        lock (_statsLock)
+        {
+            SubtractSavedStats(_appStats, apps);
+            SubtractSavedStats(_websiteStats, websites);
+            foreach (var (key, delta) in apps)
+            {
+                Interlocked.Add(ref key.App.UnflushedDbDlBytes, -delta.Download);
+                Interlocked.Add(ref key.App.UnflushedDbUlBytes, -delta.Upload);
+            }
+        }
+        if (apps.Length > 0) _todayTotalsCache = _statsDb.GetTodayTotalsByApp();
+    }
+
+    private static void SubtractSavedStats<TKey>(Dictionary<TKey, StatsDelta> pending,
+        IEnumerable<KeyValuePair<TKey, StatsDelta>> saved) where TKey : notnull
+    {
+        foreach (var (key, delta) in saved)
+        {
+            var remaining = pending[key];
+            long dl = remaining.Download - delta.Download;
+            long ul = remaining.Upload - delta.Upload;
+            if (dl == 0 && ul == 0)
+                pending.Remove(key);
+            else
+                pending[key] = remaining with { Download = dl, Upload = ul };
+        }
     }
 
     public void SetAppLimit(string appPath, string appName, TrafficDirection direction, bool enabled, long limitBytesPerSec)
@@ -1484,7 +1538,7 @@ public sealed class NetworkMonitorService : IDisposable
         return GetCachedHost(ip);
     }
 
-    private void RecordWebsiteTraffic(string flowKey, string remoteIp, string zoneLabel, long dlBytes, long ulBytes)
+    private void RecordWebsiteTraffic(string flowKey, string remoteIp, StatsBucketKey bucket, long dlBytes, long ulBytes)
     {
         if (dlBytes <= 0 && ulBytes <= 0) return;
         if (string.IsNullOrWhiteSpace(remoteIp) || remoteIp is "0.0.0.0" or "::" or "127.0.0.1" or "::1") return;
@@ -1493,16 +1547,13 @@ public sealed class NetworkMonitorService : IDisposable
         string display = !string.IsNullOrWhiteSpace(bestHost) ? CollapseToReadableWebsite(bestHost) : remoteIp;
         string key = display.ToLowerInvariant();
 
-        var st = _websites.GetOrAdd(key, _ => new LiveWebsiteState
+        lock (_statsLock)
         {
-            HostKey = key,
-            DisplayHost = display,
-            SampleIp = remoteIp,
-            ZoneLabel = zoneLabel
-        });
-        st.SampleIp = remoteIp;
-        if (dlBytes > 0) Interlocked.Add(ref st.UnflushedDbDlBytes, dlBytes);
-        if (ulBytes > 0) Interlocked.Add(ref st.UnflushedDbUlBytes, ulBytes);
+            var id = (key, bucket);
+            _websiteStats.TryGetValue(id, out var pending);
+            _websiteStats[id] = new StatsDelta(bucket.Minute, key, display, bucket.Zone,
+                pending.Download + dlBytes, pending.Upload + ulBytes, remoteIp);
+        }
     }
 
     private static string CollapseToReadableWebsite(string host)
@@ -1593,6 +1644,13 @@ public sealed class NetworkMonitorService : IDisposable
         _cts.Dispose();
         _cts = null;
         Mode = EngineMode.Stopped;
+        ReleaseCaptureInstance();
+    }
+
+    private void ReleaseCaptureInstance()
+    {
+        _captureInstance?.Dispose();
+        _captureInstance = null;
     }
 
     public void Dispose()

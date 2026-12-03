@@ -32,7 +32,7 @@ public class ConfigStore
 
     public event Action? ConfigChanged;
 
-    public void LoadAll()
+    public void LoadAll(bool createMissing = true)
     {
         lock (_sync)
         {
@@ -45,6 +45,7 @@ public class ConfigStore
             EnsureBuiltInFilters();
 
             // Persist initial defaults so Data\ folder is populated immediately
+            if (!createMissing) return;
             if (!File.Exists(DataPaths.SettingsFile)) SaveInternal(DataPaths.SettingsFile, Settings);
             if (!File.Exists(DataPaths.RulesFile)) SaveInternal(DataPaths.RulesFile, Rules);
             if (!File.Exists(DataPaths.FiltersFile)) SaveInternal(DataPaths.FiltersFile, Filters);
@@ -52,7 +53,7 @@ public class ConfigStore
         }
     }
 
-    public void SaveSettings()
+    public virtual void SaveSettings()
     {
         lock (_sync) SaveInternal(DataPaths.SettingsFile, Settings);
         ConfigChanged?.Invoke();
@@ -80,7 +81,7 @@ public class ConfigStore
         ConfigChanged?.Invoke();
     }
 
-    public void AddOrUpdateRule(TrafficRule rule)
+    public virtual void AddOrUpdateRule(TrafficRule rule)
     {
         lock (_sync)
         {
@@ -95,7 +96,7 @@ public class ConfigStore
         SaveRules();
     }
 
-    public bool RemoveRule(string ruleId)
+    public virtual bool RemoveRule(string ruleId)
     {
         bool removed;
         lock (_sync) removed = Rules.RemoveAll(r => r.Id == ruleId) > 0;
@@ -103,7 +104,7 @@ public class ConfigStore
         return removed;
     }
 
-    public void MoveRuleOrder(string ruleId, int delta)
+    public virtual void MoveRuleOrder(string ruleId, int delta)
     {
         lock (_sync)
         {
@@ -119,7 +120,7 @@ public class ConfigStore
         SaveRules();
     }
 
-    public void AddOrUpdateFilter(TrafficFilter filter)
+    public virtual void AddOrUpdateFilter(TrafficFilter filter)
     {
         lock (_sync)
         {
@@ -130,7 +131,7 @@ public class ConfigStore
         SaveFilters();
     }
 
-    public bool RemoveFilter(string filterId)
+    public virtual bool RemoveFilter(string filterId)
     {
         bool removed;
         lock (_sync) removed = Filters.RemoveAll(f => f.Id == filterId && !f.IsBuiltIn) > 0;
@@ -138,7 +139,7 @@ public class ConfigStore
         return removed;
     }
 
-    public void AddOrUpdateZone(CustomZone zone)
+    public virtual void AddOrUpdateZone(CustomZone zone)
     {
         lock (_sync)
         {
@@ -149,7 +150,7 @@ public class ConfigStore
         SaveZones();
     }
 
-    public bool RemoveZone(string zoneId)
+    public virtual bool RemoveZone(string zoneId)
     {
         bool removed;
         lock (_sync) removed = Zones.RemoveAll(z => z.Id == zoneId) > 0;
@@ -177,7 +178,13 @@ public class ConfigStore
         var json = File.ReadAllText(filePath);
         var bundle = JsonSerializer.Deserialize<FullConfigBundle>(json, JsonOpts)
             ?? throw new InvalidDataException("Invalid NetLimiter Pro configuration file.");
+        ApplyBundle(bundle);
+    }
 
+    public virtual void ApplyBundle(FullConfigBundle bundle) => ReplaceConfig(bundle, persist: true);
+
+    protected void ReplaceConfig(FullConfigBundle bundle, bool persist)
+    {
         lock (_sync)
         {
             Settings = bundle.Settings ?? new AppSettings();
@@ -186,10 +193,39 @@ public class ConfigStore
             Zones = bundle.Zones ?? CreateDefaultZones();
             EnsureBuiltInFilters();
 
+            if (persist)
+            {
+                SaveInternal(DataPaths.SettingsFile, Settings);
+                SaveInternal(DataPaths.RulesFile, Rules);
+                SaveInternal(DataPaths.FiltersFile, Filters);
+                SaveInternal(DataPaths.ZonesFile, Zones);
+            }
+        }
+        ConfigChanged?.Invoke();
+    }
+
+    public FullConfigBundle GetBundle()
+    {
+        lock (_sync)
+            return new FullConfigBundle
+            {
+                Settings = Settings,
+                Rules = Rules.ToList(),
+                Filters = Filters.ToList(),
+                Zones = Zones.ToList()
+            };
+    }
+
+    public void ApplySettingsPatch(System.Text.Json.Nodes.JsonObject changes)
+    {
+        lock (_sync)
+        {
+            var settings = (System.Text.Json.Nodes.JsonObject)JsonSerializer.SerializeToNode(Settings)!;
+            foreach (var (name, value) in changes)
+                if (settings.ContainsKey(name))
+                    settings[name] = value?.DeepClone();
+            Settings = settings.Deserialize<AppSettings>() ?? new AppSettings();
             SaveInternal(DataPaths.SettingsFile, Settings);
-            SaveInternal(DataPaths.RulesFile, Rules);
-            SaveInternal(DataPaths.FiltersFile, Filters);
-            SaveInternal(DataPaths.ZonesFile, Zones);
         }
         ConfigChanged?.Invoke();
     }

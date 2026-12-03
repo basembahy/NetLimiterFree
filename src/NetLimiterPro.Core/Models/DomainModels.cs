@@ -385,6 +385,7 @@ public class BlockerAskRequest
     public NetworkZone Zone { get; set; }
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
     public int TimeoutSeconds { get; set; } = 30;
+    [System.Text.Json.Serialization.JsonIgnore]
     public TaskCompletionSource<BlockerAskDecision> DecisionSource { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 }
 

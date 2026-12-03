@@ -13,7 +13,7 @@ No runtime installation required — the installer is a **100% self-contained Wi
 | **Windows Installer** | **[Download NetLimiterPro-Setup.exe](https://github.com/basembahy/NetLimiterFree/releases/latest/download/NetLimiterPro-Setup.exe)** | Standard Windows Setup Wizard — installs to Program Files, creates Desktop & Start Menu shortcuts, enables automatic background startup on boot, preserves your data on upgrades, and registers an Uninstaller in Windows Installed Apps. |
 | **All Releases & Changelog** | **[View GitHub Releases](https://github.com/basembahy/NetLimiterFree/releases)** | Browse all versions and release notes. |
 
-> **Tip:** Run as **Administrator** (or launch via the installer's Desktop/Start Menu shortcut) to activate the **WinDivert 2.2 Kernel Engine** for real-time bandwidth throttling, interactive firewall blocking, Priority QoS, and data quota enforcement. Once launched elevated once, Windows automatically starts it silently in the background tray on every reboot with zero UAC prompts.
+> The installer enables the Windows monitor service by default. It starts capture before sign-in and continues when the desktop window or tray closes. Open the installer shortcut as administrator to view live traffic and control the service.
 
 ---
 
@@ -50,7 +50,7 @@ No runtime installation required — the installer is a **100% self-contained Wi
   * Real **WHOIS** (RFC 3912 with referral following), **Traceroute**, and **Ping** utilities.
   * Embedded **Remote Web Dashboard & JSON REST API** (`http://localhost:9780/`) with optional API Key / Basic Auth.
   * **User Rights & Admin PIN Access Control** lock to protect rule/setting modifications.
-* **Always-On Background Tray & Auto-Start**: Closing the window minimizes smoothly to the System Tray and automatically starts silently in the background on Windows boot (configurable in **Options**).
+* **Always-On Monitor Service**: Windows starts the service at boot and automatically restarts it after failures. The desktop app opens separately at sign-in if enabled in **Options**. Blocker requests use the configured timeout decision if the desktop app is closed.
 
 ---
 
@@ -62,7 +62,7 @@ No runtime installation required — the installer is a **100% self-contained Wi
 
 ### Commands
 ```powershell
-# Build solution & run verification test suite (55 tests)
+# Build solution & run the verification suite
 dotnet build NetLimiterPro.sln
 dotnet run --project tests\NetLimiterPro.Tests\NetLimiterPro.Tests.csproj
 

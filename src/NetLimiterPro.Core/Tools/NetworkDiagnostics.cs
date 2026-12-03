@@ -4,6 +4,7 @@ using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text;
 using NetLimiterPro.Core.Native;
+using NetLimiterPro.Core.Utilities;
 
 namespace NetLimiterPro.Core.Tools;
 
@@ -256,27 +257,25 @@ public static class NetworkDiagnostics
         if (!ProcessMetadataResolver.IsCurrentProcessElevated())
             return (false, "Administrator privileges are required to manage Windows Services.");
 
-        string args = action.ToLowerInvariant() switch
+        try
         {
-            "install" => $"create \"NetLimiterProService\" binPath= \"\\\"{exePath}\\\" --service\" start= auto DisplayName= \"NetLimiter Pro Traffic Control Service\"",
-            "start" => "start \"NetLimiterProService\"",
-            "stop" => "stop \"NetLimiterProService\"",
-            "uninstall" => "delete \"NetLimiterProService\"",
-            _ => ""
-        };
-        if (string.IsNullOrEmpty(args)) return (false, "Unknown service action.");
-
-        var psi = new ProcessStartInfo("sc", args)
+            if (action == "install")
+            {
+                MonitorServiceRegistration.Register(exePath);
+                return (true, "Registered the background monitor and automatic recovery.");
+            }
+            if (action == "uninstall")
+            {
+                MonitorServiceRegistration.ServiceCommand("stop", MonitorServiceRegistration.Name);
+                return MonitorServiceRegistration.ServiceCommand("delete", MonitorServiceRegistration.Name);
+            }
+            if (action is "start" or "stop")
+                return MonitorServiceRegistration.ServiceCommand(action, MonitorServiceRegistration.Name);
+            return (false, "Unknown service action.");
+        }
+        catch (Exception ex)
         {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true
-        };
-        using var proc = Process.Start(psi);
-        if (proc == null) return (false, "Could not start sc.exe");
-        string output = proc.StandardOutput.ReadToEnd() + proc.StandardError.ReadToEnd();
-        proc.WaitForExit(8000);
-        return (proc.ExitCode == 0, output.Trim());
+            return (false, ex.Message);
+        }
     }
 }

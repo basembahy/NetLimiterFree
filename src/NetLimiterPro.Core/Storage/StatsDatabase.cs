@@ -10,6 +10,10 @@ public sealed class StatsDatabase : IDisposable
 {
     private readonly string _connectionString;
     private readonly object _dbLock = new();
+    private long _nextDetailCleanup;
+
+    internal readonly record struct StatsDelta(long Minute, string Key, string Name, string Zone,
+        long Download, long Upload, string SampleIp = "");
 
     public StatsDatabase(string? dbPath = null)
     {
@@ -66,6 +70,27 @@ CREATE TABLE IF NOT EXISTS website_hourly (
 );
 CREATE INDEX IF NOT EXISTS idx_website_hourly_time ON website_hourly(hour_utc);
 CREATE INDEX IF NOT EXISTS idx_website_hourly_host ON website_hourly(host_key);
+
+CREATE TABLE IF NOT EXISTS traffic_minute (
+    minute_utc INTEGER NOT NULL,
+    app_path TEXT NOT NULL,
+    app_name TEXT NOT NULL,
+    zone TEXT NOT NULL,
+    dl_bytes INTEGER NOT NULL,
+    ul_bytes INTEGER NOT NULL,
+    PRIMARY KEY (minute_utc, app_path, zone)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS website_minute (
+    minute_utc INTEGER NOT NULL,
+    host_key TEXT NOT NULL,
+    display_host TEXT NOT NULL,
+    sample_ip TEXT NOT NULL,
+    zone TEXT NOT NULL,
+    dl_bytes INTEGER NOT NULL,
+    ul_bytes INTEGER NOT NULL,
+    PRIMARY KEY (minute_utc, host_key, zone)
+) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS connection_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -126,62 +151,85 @@ CREATE INDEX IF NOT EXISTS idx_blocker_time ON blocker_log(timestamp_utc DESC);
 
     public void RecordTrafficDeltas(IEnumerable<(string AppPath, string AppName, string Zone, long DlDelta, long UlDelta)> deltas, DateTime utcNow)
     {
-        var list = deltas.Where(d => d.DlDelta > 0 || d.UlDelta > 0).ToList();
-        if (list.Count == 0) return;
+        long minute = MinuteEpoch(utcNow);
+        RecordStatsBatch(deltas.Select(d => new StatsDelta(minute,
+            string.IsNullOrEmpty(d.AppPath) ? d.AppName : d.AppPath, d.AppName, d.Zone, d.DlDelta, d.UlDelta)), []);
+    }
 
-        long hourEpoch = TruncateToHourEpoch(utcNow);
+    internal static long MinuteEpoch(DateTime utc) => new DateTimeOffset(utc).ToUnixTimeSeconds() / 60 * 60;
+
+    internal void RecordStatsBatch(IEnumerable<StatsDelta> apps, IEnumerable<StatsDelta> websites)
+    {
         lock (_dbLock)
         {
             using var conn = OpenConnection();
             using var tx = conn.BeginTransaction();
-            using var cmd = conn.CreateCommand();
-            cmd.Transaction = tx;
-            cmd.CommandText = @"
-INSERT INTO traffic_hourly (hour_utc, app_path, app_name, zone, dl_bytes, ul_bytes)
-VALUES ($h, $p, $n, $z, $dl, $ul)
-ON CONFLICT(hour_utc, app_path, zone) DO UPDATE SET
-    app_name = excluded.app_name,
-    dl_bytes = dl_bytes + excluded.dl_bytes,
-    ul_bytes = ul_bytes + excluded.ul_bytes;";
+            WriteDeltas(conn, tx, apps, "traffic", "app_path", "app_name");
+            WriteDeltas(conn, tx, websites, "website", "host_key", "display_host", hasSampleIp: true);
 
-            var pH = cmd.Parameters.Add("$h", SqliteType.Integer);
-            var pP = cmd.Parameters.Add("$p", SqliteType.Text);
-            var pN = cmd.Parameters.Add("$n", SqliteType.Text);
-            var pZ = cmd.Parameters.Add("$z", SqliteType.Text);
-            var pDl = cmd.Parameters.Add("$dl", SqliteType.Integer);
-            var pUl = cmd.Parameters.Add("$ul", SqliteType.Integer);
-
-            foreach (var d in list)
+            long hour = TruncateToHourEpoch(DateTime.UtcNow);
+            bool prune = hour >= _nextDetailCleanup;
+            if (prune)
             {
-                pH.Value = hourEpoch;
-                pP.Value = string.IsNullOrEmpty(d.AppPath) ? d.AppName : d.AppPath;
-                pN.Value = d.AppName;
-                pZ.Value = d.Zone;
-                pDl.Value = d.DlDelta;
-                pUl.Value = d.UlDelta;
-                cmd.ExecuteNonQuery();
+                using var cleanup = conn.CreateCommand();
+                cleanup.Transaction = tx;
+                cleanup.CommandText = """
+                    DELETE FROM traffic_minute WHERE minute_utc < $cutoff;
+                    DELETE FROM website_minute WHERE minute_utc < $cutoff;
+                    """;
+                cleanup.Parameters.AddWithValue("$cutoff", hour - 2 * 86400);
+                cleanup.ExecuteNonQuery();
             }
-
             tx.Commit();
+            if (prune) _nextDetailCleanup = hour + 3600;
+        }
+    }
+
+    private static void WriteDeltas(SqliteConnection conn, SqliteTransaction tx, IEnumerable<StatsDelta> deltas,
+        string table, string key, string name, bool hasSampleIp = false)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        string Upsert(string suffix, string timeColumn, string timeValue) => $"""
+            INSERT INTO {table}_{suffix} ({timeColumn}, {key}, {name}, zone, dl_bytes, ul_bytes{(hasSampleIp ? ", sample_ip" : "")})
+            VALUES ({timeValue}, $key, $name, $zone, $dl, $ul{(hasSampleIp ? ", $ip" : "")})
+            ON CONFLICT({timeColumn}, {key}, zone) DO UPDATE SET
+                {name} = COALESCE(NULLIF(excluded.{name}, ''), {name}),
+                dl_bytes = dl_bytes + excluded.dl_bytes,
+                ul_bytes = ul_bytes + excluded.ul_bytes
+                {(hasSampleIp ? ", sample_ip = COALESCE(NULLIF(excluded.sample_ip, ''), sample_ip)" : "")};
+            """;
+        cmd.CommandText = Upsert("hourly", "hour_utc", "($minute / 3600) * 3600") +
+            Upsert("minute", "minute_utc", "$minute");
+        var minute = cmd.Parameters.Add("$minute", SqliteType.Integer);
+        var id = cmd.Parameters.Add("$key", SqliteType.Text);
+        var label = cmd.Parameters.Add("$name", SqliteType.Text);
+        var zone = cmd.Parameters.Add("$zone", SqliteType.Text);
+        var dl = cmd.Parameters.Add("$dl", SqliteType.Integer);
+        var ul = cmd.Parameters.Add("$ul", SqliteType.Integer);
+        var ip = hasSampleIp ? cmd.Parameters.Add("$ip", SqliteType.Text) : null;
+        foreach (var delta in deltas)
+        {
+            if (delta.Download <= 0 && delta.Upload <= 0) continue;
+            minute.Value = delta.Minute;
+            id.Value = delta.Key;
+            label.Value = delta.Name;
+            zone.Value = delta.Zone;
+            dl.Value = Math.Max(0, delta.Download);
+            ul.Value = Math.Max(0, delta.Upload);
+            if (ip != null) ip.Value = delta.SampleIp;
+            cmd.ExecuteNonQuery();
         }
     }
 
     public Dictionary<string, (long Dl, long Ul)> GetTodayTotalsByApp()
     {
         var result = new Dictionary<string, (long, long)>(StringComparer.OrdinalIgnoreCase);
-        var todayStartLocal = DateTime.Today;
-        long startEpoch = new DateTimeOffset(todayStartLocal.ToUniversalTime()).ToUnixTimeSeconds();
-
         lock (_dbLock)
         {
             using var conn = OpenConnection();
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = @"
-SELECT app_path, SUM(dl_bytes), SUM(ul_bytes)
-FROM traffic_hourly
-WHERE hour_utc >= $start
-GROUP BY app_path;";
-            cmd.Parameters.AddWithValue("$start", startEpoch);
+            using var cmd = CreateStatsQuery(conn, DateTime.Today.ToUniversalTime(), DateTime.UtcNow, null,
+                "SELECT MAX(app_path), SUM(dl_bytes), SUM(ul_bytes) FROM selected GROUP BY LOWER(app_path);");
             using var r = cmd.ExecuteReader();
             while (r.Read())
             {
@@ -189,6 +237,49 @@ GROUP BY app_path;";
             }
         }
         return result;
+    }
+
+    private static SqliteCommand CreateStatsQuery(SqliteConnection conn, DateTime fromUtc, DateTime toUtc,
+        string? zoneFilter, string query, bool website = false)
+    {
+        // Subtract detail outside the window from the two edge hours. Legacy totals have
+        // no minute records, so their hours contribute in full when they overlap the range.
+        string table = website ? "website" : "traffic";
+        string columns = website ? "host_key, display_host, sample_ip, zone" : "app_path, app_name, zone";
+        string zone = string.IsNullOrWhiteSpace(zoneFilter) || zoneFilter is "All" or "Any" ? "" : " AND zone = $zone";
+        var cmd = conn.CreateCommand();
+        cmd.CommandText = $"""
+            WITH selected AS (
+                SELECT hour_utc, {columns}, dl_bytes, ul_bytes FROM {table}_hourly
+                WHERE hour_utc BETWEEN $first AND $last{zone} AND $from <= $to
+                UNION ALL
+                SELECT $first, {columns}, -dl_bytes, -ul_bytes FROM {table}_minute
+                WHERE minute_utc >= $first AND minute_utc < $from{zone} AND $from <= $to
+                UNION ALL
+                SELECT $last, {columns}, -dl_bytes, -ul_bytes FROM {table}_minute
+                WHERE minute_utc > $to AND minute_utc < $last + 3600{zone} AND $from <= $to
+            )
+            {query}
+            """;
+        cmd.Parameters.AddWithValue("$first", TruncateToHourEpoch(fromUtc));
+        cmd.Parameters.AddWithValue("$last", TruncateToHourEpoch(toUtc));
+        cmd.Parameters.AddWithValue("$from", MinuteEpoch(fromUtc));
+        cmd.Parameters.AddWithValue("$to", MinuteEpoch(toUtc));
+        if (zone.Length > 0) cmd.Parameters.AddWithValue("$zone", zoneFilter!);
+        return cmd;
+    }
+
+    public (long DownloadBytes, long UploadBytes) GetTrafficTotals(DateTime fromUtc, DateTime toUtc, string? zoneFilter = null)
+    {
+        lock (_dbLock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = CreateStatsQuery(conn, fromUtc, toUtc, zoneFilter,
+                "SELECT COALESCE(SUM(dl_bytes), 0), COALESCE(SUM(ul_bytes), 0) FROM selected;");
+            using var reader = cmd.ExecuteReader();
+            reader.Read();
+            return (reader.GetInt64(0), reader.GetInt64(1));
+        }
     }
 
     public List<StatsBucket> GetTrafficSeries(DateTime fromUtc, DateTime toUtc, bool groupByDay, string? appPathFilter = null, string? zoneFilter = null)
@@ -201,26 +292,18 @@ GROUP BY app_path;";
         lock (_dbLock)
         {
             using var conn = OpenConnection();
-            using var cmd = conn.CreateCommand();
             var sb = new StringBuilder(@"
 SELECT (hour_utc / $bs) * $bs AS bucket, SUM(dl_bytes), SUM(ul_bytes)
-FROM traffic_hourly
-WHERE hour_utc >= $from AND hour_utc <= $to");
+FROM selected");
 
             if (!string.IsNullOrWhiteSpace(appPathFilter))
-                sb.Append(" AND LOWER(app_path) = LOWER($app)");
-            if (!string.IsNullOrWhiteSpace(zoneFilter) && zoneFilter != "Any" && zoneFilter != "All")
-                sb.Append(" AND zone = $zone");
+                sb.Append(" WHERE LOWER(app_path) = LOWER($app)");
 
             sb.Append(" GROUP BY bucket ORDER BY bucket ASC;");
-            cmd.CommandText = sb.ToString();
+            using var cmd = CreateStatsQuery(conn, fromUtc, toUtc, zoneFilter, sb.ToString());
             cmd.Parameters.AddWithValue("$bs", bucketSize);
-            cmd.Parameters.AddWithValue("$from", fromEpoch);
-            cmd.Parameters.AddWithValue("$to", toEpoch);
             if (!string.IsNullOrWhiteSpace(appPathFilter))
                 cmd.Parameters.AddWithValue("$app", appPathFilter);
-            if (!string.IsNullOrWhiteSpace(zoneFilter) && zoneFilter != "Any" && zoneFilter != "All")
-                cmd.Parameters.AddWithValue("$zone", zoneFilter);
 
             using var r = cmd.ExecuteReader();
             while (r.Read())
@@ -252,9 +335,6 @@ WHERE hour_utc >= $from AND hour_utc <= $to");
 
     public List<AppStatsSummary> GetTopApps(DateTime fromUtc, DateTime toUtc, string? zoneFilter = null, int limit = 50)
     {
-        long fromEpoch = new DateTimeOffset(fromUtc).ToUnixTimeSeconds();
-        long toEpoch = new DateTimeOffset(toUtc).ToUnixTimeSeconds();
-
         var items = new List<AppStatsSummary>();
         long fullGrandTotal = 0;
 
@@ -263,37 +343,19 @@ WHERE hour_utc >= $from AND hour_utc <= $to");
             using var conn = OpenConnection();
 
             // Query true full total across all apps in the selected range so Share% never exceeds 100%
-            using (var totCmd = conn.CreateCommand())
+            using (var totCmd = CreateStatsQuery(conn, fromUtc, toUtc, zoneFilter,
+                "SELECT COALESCE(SUM(dl_bytes + ul_bytes), 0) FROM selected;"))
             {
-                var tsb = new StringBuilder(@"
-SELECT COALESCE(SUM(MAX(0, dl_bytes) + MAX(0, ul_bytes)), 0)
-FROM traffic_hourly
-WHERE hour_utc >= $from AND hour_utc <= $to");
-                if (!string.IsNullOrWhiteSpace(zoneFilter) && zoneFilter != "Any" && zoneFilter != "All")
-                    tsb.Append(" AND zone = $zone");
-                totCmd.CommandText = tsb.ToString();
-                totCmd.Parameters.AddWithValue("$from", fromEpoch);
-                totCmd.Parameters.AddWithValue("$to", toEpoch);
-                if (!string.IsNullOrWhiteSpace(zoneFilter) && zoneFilter != "Any" && zoneFilter != "All")
-                    totCmd.Parameters.AddWithValue("$zone", zoneFilter);
                 fullGrandTotal = Convert.ToInt64(totCmd.ExecuteScalar() ?? 0L);
             }
 
-            using var cmd = conn.CreateCommand();
-            var sb = new StringBuilder(@"
-SELECT MAX(app_path), MAX(app_name), SUM(MAX(0, dl_bytes)) AS dl, SUM(MAX(0, ul_bytes)) AS ul
-FROM traffic_hourly
-WHERE hour_utc >= $from AND hour_utc <= $to");
-            if (!string.IsNullOrWhiteSpace(zoneFilter) && zoneFilter != "Any" && zoneFilter != "All")
-                sb.Append(" AND zone = $zone");
-            sb.Append(" GROUP BY LOWER(app_path) ORDER BY (dl + ul) DESC LIMIT $lim;");
-
-            cmd.CommandText = sb.ToString();
-            cmd.Parameters.AddWithValue("$from", fromEpoch);
-            cmd.Parameters.AddWithValue("$to", toEpoch);
+            using var cmd = CreateStatsQuery(conn, fromUtc, toUtc, zoneFilter, """
+                SELECT MAX(app_path), MAX(app_name), SUM(dl_bytes) AS dl, SUM(ul_bytes) AS ul
+                FROM selected GROUP BY LOWER(app_path)
+                HAVING dl > 0 OR ul > 0
+                ORDER BY (dl + ul) DESC LIMIT $lim;
+                """);
             cmd.Parameters.AddWithValue("$lim", limit);
-            if (!string.IsNullOrWhiteSpace(zoneFilter) && zoneFilter != "Any" && zoneFilter != "All")
-                cmd.Parameters.AddWithValue("$zone", zoneFilter);
 
             using var r = cmd.ExecuteReader();
             while (r.Read())
@@ -319,47 +381,10 @@ WHERE hour_utc >= $from AND hour_utc <= $to");
 
     public void RecordWebsiteDeltas(IEnumerable<(string HostKey, string DisplayHost, string SampleIp, string Zone, long DlDelta, long UlDelta)> deltas, DateTime utcNow)
     {
-        var list = deltas.Where(d => (d.DlDelta > 0 || d.UlDelta > 0) && !string.IsNullOrWhiteSpace(d.HostKey)).ToList();
-        if (list.Count == 0) return;
-
-        long hourEpoch = TruncateToHourEpoch(utcNow);
-        lock (_dbLock)
-        {
-            using var conn = OpenConnection();
-            using var tx = conn.BeginTransaction();
-            using var cmd = conn.CreateCommand();
-            cmd.Transaction = tx;
-            cmd.CommandText = @"
-INSERT INTO website_hourly (hour_utc, host_key, display_host, sample_ip, zone, dl_bytes, ul_bytes)
-VALUES ($h, $k, $d, $ip, $z, $dl, $ul)
-ON CONFLICT(hour_utc, host_key, zone) DO UPDATE SET
-    display_host = CASE WHEN LENGTH(excluded.display_host) > 0 THEN excluded.display_host ELSE display_host END,
-    sample_ip = CASE WHEN LENGTH(excluded.sample_ip) > 0 THEN excluded.sample_ip ELSE sample_ip END,
-    dl_bytes = dl_bytes + excluded.dl_bytes,
-    ul_bytes = ul_bytes + excluded.ul_bytes;";
-
-            var pH = cmd.Parameters.Add("$h", SqliteType.Integer);
-            var pK = cmd.Parameters.Add("$k", SqliteType.Text);
-            var pD = cmd.Parameters.Add("$d", SqliteType.Text);
-            var pIp = cmd.Parameters.Add("$ip", SqliteType.Text);
-            var pZ = cmd.Parameters.Add("$z", SqliteType.Text);
-            var pDl = cmd.Parameters.Add("$dl", SqliteType.Integer);
-            var pUl = cmd.Parameters.Add("$ul", SqliteType.Integer);
-
-            foreach (var d in list)
-            {
-                pH.Value = hourEpoch;
-                pK.Value = d.HostKey.ToLowerInvariant();
-                pD.Value = d.DisplayHost;
-                pIp.Value = d.SampleIp;
-                pZ.Value = d.Zone;
-                pDl.Value = d.DlDelta;
-                pUl.Value = d.UlDelta;
-                cmd.ExecuteNonQuery();
-            }
-
-            tx.Commit();
-        }
+        long minute = MinuteEpoch(utcNow);
+        RecordStatsBatch([], deltas.Where(d => !string.IsNullOrWhiteSpace(d.HostKey))
+            .Select(d => new StatsDelta(minute, d.HostKey.ToLowerInvariant(),
+                d.DisplayHost, d.Zone, d.DlDelta, d.UlDelta, d.SampleIp)));
     }
 
     public List<StatsBucket> GetWebsiteTrafficSeries(DateTime fromUtc, DateTime toUtc, bool groupByDay, string? hostKeyFilter = null, string? zoneFilter = null)
@@ -372,26 +397,18 @@ ON CONFLICT(hour_utc, host_key, zone) DO UPDATE SET
         lock (_dbLock)
         {
             using var conn = OpenConnection();
-            using var cmd = conn.CreateCommand();
             var sb = new StringBuilder(@"
-SELECT (hour_utc / $bs) * $bs AS bucket, SUM(MAX(0, dl_bytes)), SUM(MAX(0, ul_bytes))
-FROM website_hourly
-WHERE hour_utc >= $from AND hour_utc <= $to");
+SELECT (hour_utc / $bs) * $bs AS bucket, SUM(dl_bytes), SUM(ul_bytes)
+FROM selected");
 
             if (!string.IsNullOrWhiteSpace(hostKeyFilter))
-                sb.Append(" AND LOWER(host_key) = LOWER($host)");
-            if (!string.IsNullOrWhiteSpace(zoneFilter) && zoneFilter != "Any" && zoneFilter != "All")
-                sb.Append(" AND zone = $zone");
+                sb.Append(" WHERE LOWER(host_key) = LOWER($host)");
 
             sb.Append(" GROUP BY bucket ORDER BY bucket ASC;");
-            cmd.CommandText = sb.ToString();
+            using var cmd = CreateStatsQuery(conn, fromUtc, toUtc, zoneFilter, sb.ToString(), website: true);
             cmd.Parameters.AddWithValue("$bs", bucketSize);
-            cmd.Parameters.AddWithValue("$from", fromEpoch);
-            cmd.Parameters.AddWithValue("$to", toEpoch);
             if (!string.IsNullOrWhiteSpace(hostKeyFilter))
                 cmd.Parameters.AddWithValue("$host", hostKeyFilter);
-            if (!string.IsNullOrWhiteSpace(zoneFilter) && zoneFilter != "Any" && zoneFilter != "All")
-                cmd.Parameters.AddWithValue("$zone", zoneFilter);
 
             using var r = cmd.ExecuteReader();
             while (r.Read())
@@ -430,37 +447,19 @@ WHERE hour_utc >= $from AND hour_utc <= $to");
         {
             using var conn = OpenConnection();
 
-            using (var totCmd = conn.CreateCommand())
+            using (var totCmd = CreateStatsQuery(conn, fromUtc, toUtc, zoneFilter,
+                "SELECT COALESCE(SUM(dl_bytes + ul_bytes), 0) FROM selected;", website: true))
             {
-                var tsb = new StringBuilder(@"
-SELECT COALESCE(SUM(MAX(0, dl_bytes) + MAX(0, ul_bytes)), 0)
-FROM website_hourly
-WHERE hour_utc >= $from AND hour_utc <= $to");
-                if (!string.IsNullOrWhiteSpace(zoneFilter) && zoneFilter != "Any" && zoneFilter != "All")
-                    tsb.Append(" AND zone = $zone");
-                totCmd.CommandText = tsb.ToString();
-                totCmd.Parameters.AddWithValue("$from", fromEpoch);
-                totCmd.Parameters.AddWithValue("$to", toEpoch);
-                if (!string.IsNullOrWhiteSpace(zoneFilter) && zoneFilter != "Any" && zoneFilter != "All")
-                    totCmd.Parameters.AddWithValue("$zone", zoneFilter);
                 fullGrandTotal = Convert.ToInt64(totCmd.ExecuteScalar() ?? 0L);
             }
 
-            using var cmd = conn.CreateCommand();
-            var sb = new StringBuilder(@"
-SELECT host_key, MAX(display_host), MAX(sample_ip), SUM(MAX(0, dl_bytes)) AS dl, SUM(MAX(0, ul_bytes)) AS ul
-FROM website_hourly
-WHERE hour_utc >= $from AND hour_utc <= $to");
-            if (!string.IsNullOrWhiteSpace(zoneFilter) && zoneFilter != "Any" && zoneFilter != "All")
-                sb.Append(" AND zone = $zone");
-            sb.Append(" GROUP BY LOWER(host_key) ORDER BY (dl + ul) DESC LIMIT $lim;");
-
-            cmd.CommandText = sb.ToString();
-            cmd.Parameters.AddWithValue("$from", fromEpoch);
-            cmd.Parameters.AddWithValue("$to", toEpoch);
+            using var cmd = CreateStatsQuery(conn, fromUtc, toUtc, zoneFilter, """
+                SELECT MAX(host_key), MAX(display_host), MAX(sample_ip), SUM(dl_bytes) AS dl, SUM(ul_bytes) AS ul
+                FROM selected GROUP BY LOWER(host_key)
+                HAVING dl > 0 OR ul > 0
+                ORDER BY (dl + ul) DESC LIMIT $lim;
+                """, website: true);
             cmd.Parameters.AddWithValue("$lim", limit);
-            if (!string.IsNullOrWhiteSpace(zoneFilter) && zoneFilter != "Any" && zoneFilter != "All")
-                cmd.Parameters.AddWithValue("$zone", zoneFilter);
 
             using var r = cmd.ExecuteReader();
             while (r.Read())
@@ -746,6 +745,8 @@ ON CONFLICT(rule_id, period_key) DO UPDATE SET
             cmd.CommandText = @"
 DELETE FROM traffic_hourly WHERE hour_utc < $sc;
 DELETE FROM website_hourly WHERE hour_utc < $sc;
+DELETE FROM traffic_minute WHERE (minute_utc / 3600) * 3600 < $sc;
+DELETE FROM website_minute WHERE (minute_utc / 3600) * 3600 < $sc;
 DELETE FROM connection_history WHERE end_utc < $hc;
 DELETE FROM blocker_log WHERE timestamp_utc < $hc;";
             cmd.Parameters.AddWithValue("$sc", statsCutoff);
@@ -760,7 +761,11 @@ DELETE FROM blocker_log WHERE timestamp_utc < $hc;";
         {
             using var conn = OpenConnection();
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = "DELETE FROM traffic_hourly; DELETE FROM website_hourly; DELETE FROM connection_history; DELETE FROM blocker_log;";
+            cmd.CommandText = """
+                DELETE FROM traffic_hourly; DELETE FROM website_hourly;
+                DELETE FROM traffic_minute; DELETE FROM website_minute;
+                DELETE FROM connection_history; DELETE FROM blocker_log;
+                """;
             cmd.ExecuteNonQuery();
         }
     }

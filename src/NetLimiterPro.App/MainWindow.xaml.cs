@@ -13,7 +13,6 @@ using NetLimiterPro.App.Helpers;
 using NetLimiterPro.App.ViewModels;
 using NetLimiterPro.Core.Engine;
 using NetLimiterPro.Core.Models;
-using NetLimiterPro.Core.Remote;
 using NetLimiterPro.Core.Tools;
 using NetLimiterPro.Core.Updates;
 using NetLimiterPro.Core.Utilities;
@@ -23,8 +22,7 @@ namespace NetLimiterPro.App;
 
 public partial class MainWindow : Window
 {
-    private readonly NetworkMonitorService _monitor;
-    private readonly RemoteAdminServer _remoteServer;
+    private readonly DesktopMonitor _monitor;
     private readonly GitHubUpdateService _updater = new();
     private readonly DispatcherTimer _statsAutoRefreshTimer;
     private readonly DispatcherTimer _backgroundUpdateTimer;
@@ -199,11 +197,10 @@ public partial class MainWindow : Window
         public string Action => Raw.Action;
     }
 
-    public MainWindow(NetworkMonitorService monitor, RemoteAdminServer remoteServer)
+    internal MainWindow(DesktopMonitor monitor)
     {
         InitializeComponent();
         _monitor = monitor;
-        _remoteServer = remoteServer;
 
         GridActivity.ItemsSource = _activityRows;
         GridStatsApps.ItemsSource = _statsAppRows;
@@ -289,7 +286,7 @@ public partial class MainWindow : Window
         {
             _trayIcon = new WinForms.NotifyIcon
             {
-                Text = "NetLimiter Pro 5.7.3",
+                Text = "NetLimiter Pro 5.7.4",
                 Visible = true
             };
 
@@ -397,7 +394,7 @@ public partial class MainWindow : Window
         StatusGlobalDl.Text = $"▼ DL: {gDl}";
         StatusGlobalUl.Text = $"▲ UL: {gUl}";
         StatusCounts.Text = $"Conns: {snap.TotalConnections} | Rules: {snap.ActiveRulesCount} | Blocked: {snap.BlockedPacketsCount} | Throttled: {snap.ThrottledPacketsCount}";
-        StatusRemote.Text = _remoteServer.IsRunning ? $"Remote Web UI: {_remoteServer.ListenUrl}" : "Remote API: Off";
+        StatusRemote.Text = _monitor.Remote.IsRunning ? $"Remote Web UI: {_monitor.Remote.ListenUrl}" : "Remote API: Off";
 
         if (_trayIcon != null)
         {
@@ -1181,18 +1178,18 @@ public partial class MainWindow : Window
 
     private void RefreshQuotasTab()
     {
-        GridQuotas.ItemsSource = _monitor.Rules.GetAllQuotaStatuses().Select(q => new QuotaDisplayRow { Raw = q }).ToList();
+        GridQuotas.ItemsSource = _monitor.GetAllQuotaStatuses().Select(q => new QuotaDisplayRow { Raw = q }).ToList();
     }
 
     private (DateTime FromUtc, DateTime ToUtc, bool GroupByDay, string ZoneFilter) GetStatsQueryWindow()
     {
         string rangeTag = (CmbStatsRange.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "24h";
-        string zoneFilter = (CmbStatsZone.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "All";
+        string zoneFilter = (CmbStatsZone.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "Internet";
 
         DateTime toUtc = DateTime.UtcNow;
         (DateTime fromUtc, bool byDay) = rangeTag switch
         {
-            "24h" => (toUtc.AddHours(-23), false),
+            "24h" => (toUtc.AddHours(-24), false),
             "7d" => (toUtc.AddDays(-6), true),
             "30d" => (toUtc.AddDays(-29), true),
             "month" => (new DateTime(DateTime.Now.Year, DateTime.Now.Month, 1).ToUniversalTime(), true),
@@ -1249,9 +1246,9 @@ public partial class MainWindow : Window
             _isInitializing = prevInit;
         }
 
-        long dl = topApps.Sum(a => a.DownloadBytes);
-        long ul = topApps.Sum(a => a.UploadBytes);
+        var (dl, ul) = _monitor.StatsDb.GetTrafficTotals(fromUtc, toUtc, zoneFilter);
         TxtStatsSummary.Text = $"DL: {FormatHelper.FormatBytes(dl)}  |  UL: {FormatHelper.FormatBytes(ul)}  |  Total: {FormatHelper.FormatBytes(dl + ul)}";
+        TxtStatsSummary.ToolTip = $"{fromUtc.ToLocalTime():g} – {toUtc.ToLocalTime():g}\nOlder records have hourly precision.";
         if (TxtStatsAutoRefresh != null)
             TxtStatsAutoRefresh.Text = $"● Live (auto-refresh 5s) · Updated {DateTime.Now:HH:mm:ss}";
 
@@ -1322,9 +1319,10 @@ public partial class MainWindow : Window
     private void RefreshToolsRemoteAndDiagnostics()
     {
         var s = _monitor.Config.Settings;
-        TxtRemoteStatus.Text = _remoteServer.IsRunning
-            ? $"Status: Running ({_remoteServer.ListenUrl})"
-            : $"Status: Stopped {(_remoteServer.LastError != "" ? $"({_remoteServer.LastError})" : "")}";
+        var remote = _monitor.Remote;
+        TxtRemoteStatus.Text = remote.IsRunning
+            ? $"Status: Running ({remote.ListenUrl})"
+            : $"Status: Stopped {(remote.LastError != "" ? $"({remote.LastError})" : "")}";
         TxtRemoteUrl.Text = $"Dashboard URL: http://localhost:{s.RemoteAdminPort}/   (LAN: {(s.RemoteAdminAllowLan ? "Enabled" : "Localhost Only")})";
         TxtRemoteApiKeyDisplay.Text = $"REST API Key: {s.RemoteApiKey}   |   Auth Required: {(s.RemoteRequireAuth ? "Yes" : "No")}";
 
@@ -1574,7 +1572,7 @@ public partial class MainWindow : Window
         if (!EnsureUnlocked()) return;
         if (GridQuotas.SelectedItem is QuotaDisplayRow row)
         {
-            _monitor.Rules.ResetQuota(row.RuleId);
+            _monitor.ResetQuota(row.RuleId);
             RefreshQuotasTab();
         }
     }
@@ -1584,7 +1582,7 @@ public partial class MainWindow : Window
         if (!EnsureUnlocked()) return;
         if (GridQuotas.SelectedItem is QuotaDisplayRow row)
         {
-            _monitor.Rules.ResetQuota(row.RuleId);
+            _monitor.ResetQuota(row.RuleId);
             _monitor.Config.RemoveRule(row.RuleId);
         }
     }
@@ -1815,23 +1813,24 @@ public partial class MainWindow : Window
     {
         _monitor.Config.Settings.RemoteAdminEnabled = true;
         _monitor.Config.SaveSettings();
-        _remoteServer.Start();
+        _monitor.StartRemote();
         RefreshToolsRemoteAndDiagnostics();
     }
 
     private void BtnStopRemote_Click(object sender, RoutedEventArgs e)
     {
-        _remoteServer.Stop();
+        _monitor.StopRemote();
         RefreshToolsRemoteAndDiagnostics();
     }
 
     private void BtnOpenWebUi_Click(object sender, RoutedEventArgs e)
     {
-        if (!_remoteServer.IsRunning) _remoteServer.Start();
-        if (_remoteServer.IsRunning)
-            Process.Start(new ProcessStartInfo(_remoteServer.ListenUrl) { UseShellExecute = true });
+        if (!_monitor.Remote.IsRunning) _monitor.StartRemote();
+        var remote = _monitor.Remote;
+        if (remote.IsRunning)
+            Process.Start(new ProcessStartInfo(remote.ListenUrl) { UseShellExecute = true });
         else
-            MessageBox.Show($"Could not start Remote Web Server: {_remoteServer.LastError}", "Remote Admin", MessageBoxButton.OK, MessageBoxImage.Warning);
+            MessageBox.Show($"Could not start Remote Web Server: {remote.LastError}", "Remote Admin", MessageBoxButton.OK, MessageBoxImage.Warning);
     }
 
     private void BtnRefreshDiag_Click(object sender, RoutedEventArgs e) => RefreshToolsRemoteAndDiagnostics();
@@ -1843,9 +1842,21 @@ public partial class MainWindow : Window
 
     private void RunServiceCmd(string action)
     {
+        bool switching = action == "start" && !_monitor.UsesService && _monitor.IsElevated;
+        if (switching) _monitor.StopLocal();
         var (ok, output) = NetworkDiagnostics.ControlWindowsService(action, Environment.ProcessPath ?? "");
         MessageBox.Show(string.IsNullOrWhiteSpace(output) ? (ok ? "Success." : "Failed.") : output,
             $"Windows Service ({action})", MessageBoxButton.OK, ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
+        if (switching)
+        {
+            if (!ok) _monitor.Start(captureEnabled: true);
+            else if (Environment.ProcessPath is { } exe && Application.Current is App app)
+            {
+                app.ReleaseSingleInstanceMutex();
+                Process.Start(new ProcessStartInfo(exe) { UseShellExecute = true });
+                app.ShutdownCleanly();
+            }
+        }
         RefreshToolsRemoteAndDiagnostics();
     }
 
@@ -1864,8 +1875,8 @@ public partial class MainWindow : Window
             }
             if (dlg.RemoteServerNeedsRestart)
             {
-                _remoteServer.Stop();
-                if (_monitor.Config.Settings.RemoteAdminEnabled) _remoteServer.Start();
+                _monitor.StopRemote();
+                if (_monitor.Config.Settings.RemoteAdminEnabled) _monitor.StartRemote();
             }
             InitializeUiFromSettings();
             RefreshToolsRemoteAndDiagnostics();

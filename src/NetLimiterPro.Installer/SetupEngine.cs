@@ -5,6 +5,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using Microsoft.Win32;
+using NetLimiterPro.Core.Utilities;
 
 namespace NetLimiterPro.Installer;
 
@@ -15,7 +16,7 @@ public class InstallOptions
     public bool CreateDesktopShortcut { get; set; } = true;
     public bool CreateStartMenuShortcut { get; set; } = true;
     public bool StartWithWindows { get; set; } = true;
-    public bool InstallWindowsService { get; set; } = false;
+    public bool InstallWindowsService { get; set; } = true;
     public bool AddFirewallRule { get; set; } = true;
     public bool RegisterUninstall { get; set; } = true;
 }
@@ -31,6 +32,8 @@ public class SetupEngine
 
     public void Install(InstallOptions opts, Action<int> progress, Action<string> log)
     {
+        string mainExe = Path.Combine(opts.InstallDir, "NetLimiterPro.exe");
+        if (opts.InstallWindowsService) MonitorServiceRegistration.ValidateExecutable(mainExe);
         log($"Preparing installation to: {opts.InstallDir}");
         progress(5);
 
@@ -103,8 +106,6 @@ public class SetupEngine
         }
         progress(80);
 
-        string mainExe = Path.Combine(opts.InstallDir, "NetLimiterPro.exe");
-
         // Create Windows Shortcuts (with RunAsAdmin flag so WinDivert Kernel Engine starts immediately!)
         if (opts.CreateDesktopShortcut)
         {
@@ -126,12 +127,11 @@ public class SetupEngine
         // Automatic startup with Windows (Elevated Scheduled Task so WinDivert starts silently in tray on boot!)
         if (opts.StartWithWindows)
         {
-            try
+            if (StartupManager.CreateElevatedLogonTask(mainExe, startMinimized: true))
             {
-                RunCommand("schtasks.exe", $"/Create /TN \"NetLimiterProAutoStart\" /TR \"\\\"{mainExe}\\\" --minimized\" /SC ONLOGON /RL HIGHEST /F");
-                log("Registered elevated automatic Windows startup task (starts quietly in System Tray on boot).");
+                log("Registered elevated startup at sign-in, including on battery power.");
             }
-            catch (Exception ex)
+            else
             {
                 try
                 {
@@ -139,16 +139,20 @@ public class SetupEngine
                     runKey?.SetValue("NetLimiterPro", $"\"{mainExe}\" --minimized");
                     log("Registered automatic startup with Windows (Registry).");
                 }
-                catch { log($"Startup note: {ex.Message}"); }
+                catch (Exception ex) { log($"Startup note: {ex.Message}"); }
             }
         }
 
-        // Optional Windows Service
         if (opts.InstallWindowsService)
         {
-            RunCommand("sc", $"create \"NetLimiterProService\" binPath= \"\\\"{mainExe}\\\" --service\" start= auto DisplayName= \"NetLimiter Pro Traffic Control Service\"");
-            RunCommand("sc", "start \"NetLimiterProService\"");
-            log("Installed & started NetLimiterProService Windows Service.");
+            MonitorServiceRegistration.Register(mainExe);
+            MonitorServiceRegistration.StartAndWait();
+            log("Started the background monitor service with automatic startup and recovery.");
+        }
+        else if (MonitorServiceRegistration.IsInstalled())
+        {
+            var result = MonitorServiceRegistration.ServiceCommand("delete", MonitorServiceRegistration.Name);
+            if (!result.Success) throw new InvalidOperationException(result.Output);
         }
 
         // Optional Windows Firewall Rule for Remote Web Admin
@@ -167,8 +171,8 @@ public class SetupEngine
             {
                 long sizeKb = Directory.GetFiles(opts.InstallDir, "*", SearchOption.AllDirectories).Sum(f => new FileInfo(f).Length) / 1024;
                 using var key = Registry.LocalMachine.CreateSubKey(UninstallRegKey);
-                key.SetValue("DisplayName", "NetLimiter Pro 5.7.3");
-                key.SetValue("DisplayVersion", "5.7.3");
+                key.SetValue("DisplayName", "NetLimiter Pro 5.7.4");
+                key.SetValue("DisplayVersion", "5.7.4");
                 key.SetValue("Publisher", "NetLimiter Pro");
                 key.SetValue("InstallLocation", opts.InstallDir);
                 key.SetValue("DisplayIcon", mainExe);
@@ -224,7 +228,7 @@ public class SetupEngine
         progress(55);
 
         // Remove registry keys, scheduled auto-start task & firewall rule
-        RunCommand("schtasks.exe", "/Delete /TN \"NetLimiterProAutoStart\" /F");
+        StartupManager.RemoveScheduledTask();
         try { Registry.LocalMachine.DeleteSubKeyTree(UninstallRegKey, false); } catch { }
         try { using var rk = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", true); rk?.DeleteValue("NetLimiterPro", false); } catch { }
         try { using var rk = Registry.CurrentUser.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", true); rk?.DeleteValue("NetLimiterPro", false); } catch { }
@@ -261,6 +265,13 @@ public class SetupEngine
     {
         // 1. Stop Windows service first (if installed) so it doesn't hold NetLimiterPro.exe or WinDivert open
         RunCommand("sc", "stop \"NetLimiterProService\"");
+        var stopTime = Stopwatch.StartNew();
+        while (IsServiceRunning(MonitorServiceRegistration.Name))
+        {
+            if (stopTime.Elapsed >= TimeSpan.FromSeconds(20))
+                throw new InvalidOperationException("The background monitor service did not stop in time for the upgrade.");
+            Thread.Sleep(250);
+        }
 
         // 2. Stop all running NetLimiterPro desktop processes
         StopRunningInstances(log);

@@ -1,7 +1,6 @@
 using System.Windows;
+using System.ServiceProcess;
 using NetLimiterPro.App.Helpers;
-using NetLimiterPro.Core.Engine;
-using NetLimiterPro.Core.Remote;
 using NetLimiterPro.Core.Storage;
 using NetLimiterPro.Core.Utilities;
 
@@ -9,10 +8,8 @@ namespace NetLimiterPro.App;
 
 public partial class App : Application
 {
-    public ConfigStore ConfigStore { get; private set; } = null!;
-    public StatsDatabase StatsDb { get; private set; } = null!;
-    public NetworkMonitorService Monitor { get; private set; } = null!;
-    public RemoteAdminServer RemoteServer { get; private set; } = null!;
+    private StatsDatabase? _statsDb;
+    private DesktopMonitor? _monitor;
     private MainWindow? _mainWindow;
     private System.Threading.Mutex? _singleInstanceMutex;
 
@@ -20,24 +17,33 @@ public partial class App : Application
     {
         base.OnStartup(e);
 
+        if (e.Args.Any(a => a.Equals("--service", StringComparison.OrdinalIgnoreCase)))
+        {
+            using var service = new MonitorWindowsService();
+            ServiceBase.Run(service);
+            Shutdown();
+            return;
+        }
+
         DispatcherUnhandledException += (_, args) =>
         {
             args.Handled = true;
             LogError("UI Exception", args.Exception);
+            if (args.Exception is MonitorCommandException)
+                MessageBox.Show(args.Exception.Message, "Windows monitor service", MessageBoxButton.OK, MessageBoxImage.Warning);
         };
         AppDomain.CurrentDomain.UnhandledException += (_, args) =>
         {
             if (args.ExceptionObject is Exception ex) LogError("Fatal Exception", ex);
         };
 
-        bool headlessService = e.Args.Any(a => a.Equals("--service", StringComparison.OrdinalIgnoreCase));
         bool startMinimized = e.Args.Any(a => a.Equals("--minimized", StringComparison.OrdinalIgnoreCase));
         string? screenshotPath = e.Args.FirstOrDefault(a => a.StartsWith("--screenshot=", StringComparison.OrdinalIgnoreCase))?[13..].Trim('"');
         int screenshotTab = int.TryParse(e.Args.FirstOrDefault(a => a.StartsWith("--tab=", StringComparison.OrdinalIgnoreCase))?[6..], out int tIdx) ? tIdx : -1;
         bool forceDark = e.Args.Any(a => a.Equals("--dark", StringComparison.OrdinalIgnoreCase));
 
         // Prevent duplicate instances from double-recording traffic statistics into SQLite
-        if (!headlessService && string.IsNullOrEmpty(screenshotPath))
+        if (string.IsNullOrEmpty(screenshotPath))
         {
             _singleInstanceMutex = new System.Threading.Mutex(true, @"Local\NetLimiterPro_SingleInstance_v5", out bool createdNew);
             if (!createdNew)
@@ -50,24 +56,15 @@ public partial class App : Application
             }
         }
 
-        ConfigStore = new ConfigStore();
-        ConfigStore.LoadAll();
-        if (forceDark) ConfigStore.Settings.DarkMode = true;
-        StatsDb = new StatsDatabase();
-        Monitor = new NetworkMonitorService(ConfigStore, StatsDb);
-        RemoteServer = new RemoteAdminServer(Monitor);
+        _statsDb = new StatsDatabase();
+        var monitor = new DesktopMonitor(_statsDb, Dispatcher, MonitorServiceRegistration.IsInstalled());
+        _monitor = monitor;
+        var settings = monitor.Config.Settings;
+        if (forceDark) settings.DarkMode = true;
 
-        if (headlessService)
-        {
-            Monitor.Start();
-            if (ConfigStore.Settings.RemoteAdminEnabled)
-                RemoteServer.Start();
-            return;
-        }
+        ThemeManager.ApplyTheme(settings.DarkMode);
 
-        ThemeManager.ApplyTheme(ConfigStore.Settings.DarkMode);
-
-        _mainWindow = new MainWindow(Monitor, RemoteServer);
+        _mainWindow = new MainWindow(monitor);
         MainWindow = _mainWindow;
 
         if (!string.IsNullOrEmpty(screenshotPath))
@@ -85,7 +82,7 @@ public partial class App : Application
             };
             _mainWindow.Show();
         }
-        else if (startMinimized || ConfigStore.Settings.StartMinimized)
+        else if (startMinimized || settings.StartMinimized)
         {
             _mainWindow.ShowInTaskbar = false;
             _mainWindow.WindowState = WindowState.Minimized;
@@ -101,12 +98,9 @@ public partial class App : Application
         {
             try
             {
-                if (string.IsNullOrEmpty(screenshotPath) && ConfigStore.Settings.StartWithWindows)
+                monitor.Start(captureEnabled: string.IsNullOrEmpty(screenshotPath));
+                if (string.IsNullOrEmpty(screenshotPath) && settings.StartWithWindows)
                     StartupManager.ApplyAutoStart(true, Environment.ProcessPath, startMinimized: true);
-
-                Monitor.Start();
-                if (ConfigStore.Settings.RemoteAdminEnabled)
-                    RemoteServer.Start();
             }
             catch (Exception ex) { LogError("Engine Start", ex); }
         });
@@ -122,21 +116,17 @@ public partial class App : Application
     public void ShutdownCleanly()
     {
         ReleaseSingleInstanceMutex();
-        try { RemoteServer?.Dispose(); } catch { }
-        try { Monitor?.Dispose(); } catch { }
-        try { StatsDb?.Dispose(); } catch { }
         Shutdown();
     }
 
     protected override void OnExit(ExitEventArgs e)
     {
-        try { RemoteServer?.Dispose(); } catch { }
-        try { Monitor?.Dispose(); } catch { }
-        try { StatsDb?.Dispose(); } catch { }
+        try { _monitor?.Dispose(); } catch { }
+        try { _statsDb?.Dispose(); } catch { }
         base.OnExit(e);
     }
 
-    private static void LogError(string context, Exception ex)
+    internal static void LogError(string context, Exception ex)
     {
         try
         {

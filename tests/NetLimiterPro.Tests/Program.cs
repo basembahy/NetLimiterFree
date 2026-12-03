@@ -1,6 +1,9 @@
 using System.Net;
 using System.Net.Http;
 using System.Runtime.InteropServices;
+using System.Text.Json.Nodes;
+using System.Xml.Linq;
+using Microsoft.Data.Sqlite;
 using NetLimiterPro.Core.Engine;
 using NetLimiterPro.Core.Models;
 using NetLimiterPro.Core.Native;
@@ -27,6 +30,39 @@ void Assert(bool condition, string name)
 }
 
 Console.WriteLine("=== NetLimiter Pro Core Verification Suite ===\n");
+
+const string startupExe = @"C:\Program Files\Network & Bandwidth\NetLimiterPro.exe";
+const string startupSid = "S-1-5-21-100-200-300-1001";
+var task = XElement.Parse(StartupManager.BuildLogonTaskXml(startupExe, true, startupSid));
+var ns = task.Name.Namespace;
+var powerSettings = task.Element(ns + "Settings")!;
+Assert((bool?)powerSettings.Element(ns + "DisallowStartIfOnBatteries") == false &&
+    (bool?)powerSettings.Element(ns + "StopIfGoingOnBatteries") == false &&
+    (string?)powerSettings.Element(ns + "ExecutionTimeLimit") == "PT0S",
+    "Windows startup task runs on battery with no runtime limit");
+Assert((string?)task.Descendants(ns + "Command").Single() == startupExe &&
+    (string?)task.Descendants(ns + "Arguments").Single() == "--minimized" &&
+    task.Descendants(ns + "UserId").All(id => id.Value == startupSid),
+    "Windows startup task uses the signed-in account and preserves executable paths with special characters");
+
+using (var frame = new MemoryStream())
+{
+    var ask = new BlockerAskRequest { AppName = "Example", RemoteIp = "192.0.2.10" };
+    var reply = new MonitorPipe.Reply(Status: new MonitorPipe.MonitorStatus("test:1", new SystemActivitySnapshot(),
+        new FullConfigBundle(), [ask], [], []));
+    await MonitorPipe.WriteAsync(frame, reply, CancellationToken.None);
+    frame.Position = 0;
+    var decoded = await MonitorPipe.ReadAsync<MonitorPipe.Reply>(frame, CancellationToken.None);
+    Assert(decoded.Status?.Asks.Single().RequestId == ask.RequestId && decoded.Status.Config != null,
+        "The service transports monitor state and actionable blocker requests");
+    frame.Position = 0;
+    frame.Write(new byte[] { 255, 255, 255, 127 });
+    frame.Position = 0;
+    bool refused = false;
+    try { _ = await MonitorPipe.ReadAsync<MonitorPipe.Reply>(frame, CancellationToken.None); }
+    catch (InvalidDataException) { refused = true; }
+    Assert(refused, "The monitor pipe rejects oversized message headers");
+}
 
 // 1. WinDivert ABI struct layout check (must match windivert.h!)
 Assert(Marshal.SizeOf<WinDivertNative.WINDIVERT_ADDRESS>() == 80,
@@ -81,6 +117,10 @@ try
     DataPaths.OverrideDataDirectory(tempDir);
     var cfg = new ConfigStore();
     cfg.LoadAll();
+    var originalSettings = cfg.Settings;
+    cfg.ApplySettingsPatch(new JsonObject { [nameof(AppSettings.ShowInfoPanel)] = !originalSettings.ShowInfoPanel });
+    Assert(cfg.Settings.ShowInfoPanel != originalSettings.ShowInfoPanel &&
+        cfg.Settings.BlockerEnabled == originalSettings.BlockerEnabled, "Service settings patches preserve unrelated settings");
     Assert(cfg.Filters.Count >= 5, $"Built-in filters loaded ({cfg.Filters.Count})");
 
     using var db = new StatsDatabase(DataPaths.StatsDbFile);
@@ -164,6 +204,57 @@ try
     var topWebs = db.GetTopWebsites(DateTime.UtcNow.AddDays(-1), DateTime.UtcNow.AddHours(1));
     Assert(topWebs.Count == 2 && topWebs[0].DisplayHost == "youtube.com" && Math.Abs(topWebs.Sum(w => w.SharePercent) - 100.0) < 0.01,
         "SQLite website_hourly records websites and normalizes share to 100%");
+
+    string rollingDbPath = Path.Combine(tempDir, "rolling.db");
+    using (var rollingDb = new StatsDatabase(rollingDbPath))
+    using (var rollingMonitor = new NetworkMonitorService(cfg, rollingDb))
+    {
+        var end = DateTime.UtcNow.Date.AddHours(DateTime.UtcNow.Hour).AddMinutes(41);
+        var start = end.AddHours(-24);
+        var app = new ProcessMetadata { Pid = 12345, ExePath = @"C:\Apps\example.exe", DisplayName = "Example" };
+        void ReceiveAt(DateTime time, int bytes, ProcessMetadata owner, string ip = "8.8.8.8",
+            NetworkZone zone = NetworkZone.Internet, string zoneLabel = "Internet")
+        {
+            string key = NetworkMonitorService.MakeFlowKey(ProtocolType.TCP, "192.168.1.50", 49152, ip, 443);
+            rollingMonitor.RecordTrafficPacket(owner, key, ProtocolType.TCP, "192.168.1.50", 49152, ip, 443,
+                zone, zoneLabel, TrafficDirection.Inbound, bytes, "Allowed", time);
+        }
+
+        ReceiveAt(start.AddMinutes(-1), 7000, app);
+        ReceiveAt(start, 500, new ProcessMetadataResolver().Resolve(0));
+        ReceiveAt(start.AddMinutes(10), 200, app);
+        ReceiveAt(end, 100, app);
+        ReceiveAt(end.AddMinutes(1), 5000, app);
+        ReceiveAt(end, 300, app, "192.168.1.60", NetworkZone.LocalNetwork, "Local Network");
+        rollingMonitor.FlushStatsAndHistoryToDatabase();
+        rollingMonitor.FlushStatsAndHistoryToDatabase();
+
+        Assert(rollingDb.GetTrafficTotals(start, end, "Internet") == (800L, 0L) &&
+            rollingDb.GetTrafficTotals(start, end) == (1100L, 0L) &&
+            rollingDb.GetTopApps(start, end, "Local Network").Single().DownloadBytes == 300,
+            "Last 24 hours uses packet timestamps and packet zones across flushes and late process attribution");
+        Assert(rollingDb.GetTrafficSeries(start, end, false, app.ExePath, "Internet").Sum(b => b.DownloadBytes) == 800 &&
+            rollingDb.GetWebsiteTrafficSeries(start, end, false, "8.8.8.8", "Internet").Sum(b => b.DownloadBytes) == 800 &&
+            rollingDb.GetTopWebsites(start, end, "Internet").Single().DownloadBytes == 800,
+            "Application and website charts and summaries agree at both 24-hour boundaries");
+
+        using var legacy = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = rollingDbPath }.ToString());
+        legacy.Open();
+        using var seed = legacy.CreateCommand();
+        seed.CommandText = """
+            INSERT INTO traffic_hourly (hour_utc,app_path,app_name,zone,dl_bytes,ul_bytes)
+            VALUES ($hour,'legacy.exe','Legacy','Internet',50,0);
+            """;
+        seed.Parameters.AddWithValue("$hour", StatsDatabase.TruncateToHourEpoch(start));
+        seed.ExecuteNonQuery();
+        var largest = rollingDb.GetTopApps(start, end, "Internet", limit: 1).Single();
+        Assert(rollingDb.GetTrafficTotals(start, end, "Internet") == (850L, 0L) &&
+            largest.DownloadBytes == 800 && Math.Abs(largest.SharePercent - 800.0 / 850.0 * 100) < 0.001,
+            "Legacy edge-hour data stays visible and totals include applications below the display limit");
+        rollingDb.ClearAllStats();
+        Assert(rollingDb.GetTrafficTotals(start, end) == (0L, 0L) && rollingDb.GetTopWebsites(start, end).Count == 0,
+            "Clearing stats removes hourly and minute records");
+    }
 
     byte[] httpPayload = System.Text.Encoding.ASCII.GetBytes("GET / HTTP/1.1\r\nHost: www.github.com:80\r\n\r\n");
     Assert(WinDivertNative.TryExtractServerHostname(httpPayload) == "www.github.com", "HTTP Host header domain extractor works");

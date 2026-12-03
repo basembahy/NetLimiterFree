@@ -29,13 +29,15 @@ public partial class App : Application
                 }
                 else
                 {
+                    string installDir = dirArg ?? new InstallOptions().InstallDir;
+                    string pointer = Path.Combine(installDir, "data_path.txt");
                     var opts = new InstallOptions
                     {
-                        InstallDir = dirArg ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "NetLimiter Pro"),
-                        DataDir = Path.Combine(dirArg ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "NetLimiter Pro"), "Data"),
+                        InstallDir = installDir,
+                        DataDir = File.Exists(pointer) ? File.ReadAllText(pointer).Trim() : new InstallOptions().DataDir,
                         CreateDesktopShortcut = false,
                         CreateStartMenuShortcut = false,
-                        RegisterUninstall = false
+                        RegisterUninstall = true
                     };
                     engine.Install(opts, _ => { }, _ => { });
                 }

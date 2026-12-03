@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to attach binaries to (e.g. v5.7.3)'
+        description: 'Release tag to attach binaries to (e.g. v5.7.4)'
         required: false
-        default: 'v5.7.3'
+        default: 'v5.7.4'
 
 permissions:
   contents: write
@@ -30,6 +30,7 @@ jobs:
       - name: Restore & Run Verification Tests
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           dotnet restore NetLimiterPro.sln
           dotnet build NetLimiterPro.sln -c Release --no-restore
           dotnet run --project tests/NetLimiterPro.Tests/NetLimiterPro.Tests.csproj -c Release --no-build
@@ -38,6 +39,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           $root = $PWD.Path
           $releaseDir = Join-Path $root "Release"
           $stageDir = Join-Path $root "obj\release-stage\app"
@@ -80,7 +82,7 @@ jobs:
         shell: pwsh
         run: |
           $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ inputs.tag }}" }
-          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "v5.7.3" }
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "v5.7.4" }
 
           $notes = @"
           ### Direct Download (Windows 10 / 11 x64 — Self-Contained, No Prerequisites)
@@ -88,8 +90,9 @@ jobs:
           * **Windows Installer:** ``NetLimiterPro-Setup.exe`` — Standard Setup Wizard with Desktop & Start Menu shortcuts, automatic background startup on boot, seamless in-place upgrades preserving your data, and Windows Installed Apps uninstaller.
 
           ### What's New in $tag
-          * Fixed live traffic appearing under System when a Windows socket identifies the owning application. This applies to TCP connections and uniquely owned UDP sockets, including browser QUIC traffic.
-          * Socket and flow events are tracked independently. Late owner information updates active connections, and confirmed Windows kernel sockets still appear under System.
+          * The Windows service starts monitoring before sign-in, continues after the desktop app closes, and restarts after engine failures.
+          * Last 24 Hours uses a rolling window with minute precision for new traffic, counts every recorded app, and defaults to Internet.
+          * The desktop tray can start at sign-in on battery power.
           "@
 
           $exists = gh release view $tag 2>$null
